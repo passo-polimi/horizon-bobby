@@ -461,6 +461,12 @@ impl Game<'_> {
                     remote.brand
                 ));
             }
+            let lod_dist = self.settings.horizon.lod_distance;
+            let status = if self.lod.is_some() { "Active" } else { "Standby / Loading" };
+            let mode = if self.remote.is_some() { "Multiplayer" } else { "Singleplayer" };
+            d.line(format!(
+                "[Horizon-LOD/Voxy] Distance: {lod_dist} chunks | {mode} LOD: {status}"
+            ));
         }
         let (left, right) = d.columns(&self.debug_chart_lines());
         let atlas = &self.gui.atlas;

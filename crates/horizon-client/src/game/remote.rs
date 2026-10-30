@@ -1187,7 +1187,12 @@ impl Game<'_> {
         }
         let mut freed = Vec::with_capacity(gone.len());
         for &(x, z) in &gone {
-            freed.extend(self.streaming.forget(&mut self.world, x, z));
+            if let Some(chunk) = self.streaming.forget(&mut self.world, x, z) {
+                if let Some(lod) = &mut self.lod {
+                    lod.observe(chunk.clone(), self.res.facts());
+                }
+                freed.push(chunk);
+            }
         }
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.remove_columns(gone.iter().copied());
@@ -1910,7 +1915,10 @@ impl Game<'_> {
             C::LightUpdate(p) => self.remote_light_update(&p),
             C::ForgetLevelChunk(p) => {
                 let [x, z] = p.pos;
-                self.streaming.forget(&mut self.world, x, z);
+                let chunk = self.streaming.forget(&mut self.world, x, z);
+                if let (Some(lod), Some(chunk)) = (&mut self.lod, chunk) {
+                    lod.observe(chunk, self.res.facts());
+                }
                 self.world
                     .block_entities
                     .retain(|k, _| (k.0 >> 4, k.2 >> 4) != (x, z));
