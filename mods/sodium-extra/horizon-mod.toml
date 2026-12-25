@@ -1,0 +1,54 @@
+id = "sodium_extra"
+name = "Sodium Extra + Dynamic FPS"
+version = "0.1.0"
+description = "Fine-grained performance & visual optimization suite for Horizon 26.4.1: per-category particle culling & cap, granular per-medium fog (Voxy DH synergy), Dynamic FPS (unfocused/minimized throttling), distance-capped entity shadows & item frames, menu blur / overlay / toast controls, and one-click Horizon iGPU/SMP presets."
+authors = ["passo"]
+license = "LGPL-3.0-or-later"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.4.1"
+horizon = "ee172b7b26ebc080a62d0914363e5e3c4de68c84"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
+
+[[native.module]]
+id = "bridge"
+file = "crates/horizon-client/src/game.rs"
+name = "sodium_extra_bridge"
+source = "src/sodium_extra_bridge.rs"
+
+[[native.mixin]]
+id = "particle_filter"
+target = "horizon_client_render::particles::ParticleEngine::add_with"
+kind = "HEAD"
+cancellable = true
+helper = "src/mixins/particle_filter.rs"
+bindings = [
+  { name = "engine", ty = "&ParticleEngine", value = "&*self" },
+  { name = "options", ty = "&ParticleOptions", value = "options" },
+  { name = "p", ty = "[f64; 3]", value = "p" },
+  { name = "override_limiter", ty = "bool", value = "override_limiter" },
+  { name = "always_show", ty = "bool", value = "always_show" },
+]
+
+[[native.mixin]]
+id = "entity_shadows"
+target = "horizon_client::game::entity_shadows::Game<'_>::entity_shadow_casters"
+kind = "RETURN"
+helper = "src/mixins/entity_shadows.rs"
+bindings = [
+  { name = "game", ty = "&Game<'_>", value = "&*self" },
+  { name = "casters", ty = "Vec<(DVec3, f32, f32)>", value = "$value" },
+]
+
+[[native.mixin]]
+id = "frame_post"
+target = "horizon_client::game::native_hooks::render_frame_post::Game<'_>::native_render_frame_post"
+kind = "HEAD"
+helper = "src/mixins/frame_post.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+  { name = "elapsed", ty = "std::time::Duration", value = "elapsed" },
+]
