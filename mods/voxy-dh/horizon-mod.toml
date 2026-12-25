@@ -1,6 +1,6 @@
 id = "voxy_dh"
 name = "Voxy DH (Super-Optimized)"
-version = "0.3.0"
+version = "0.4.0"
 description = "Super-optimized Voxy / Distant Horizons hybrid LOD engine for Horizon 26.4.1: 12-byte narrow GPU quad packing, Early-Z opaque pass, Voxy vertical RLE compression, zero-lock per-worker meshing, O(1) near cutouts, Freecam camera sync, and streaming Anvil/Bobby preloader."
 authors = ["passo"]
 license = "LGPL-3.0-or-later"

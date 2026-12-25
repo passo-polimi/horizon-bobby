@@ -87,3 +87,35 @@
    - `test_unknown_building_materials_preserve_windows_and_layers`
    - `test_index_existing_detail_rejects_stale_magic_and_fingerprint`
 2. Verifica completa `horizon-launcher.exe native-build` in directory temporanea isolata contro `ee172b7` (`26.4.1`), zero errori, impacchettamento finale `mods/voxy-dh/dist/voxy_dh.hmod` (`0.3.0`).
+
+---
+
+## 4. Evoluzione `v0.4.0` — Transizione Smooth LOD ↔ Chunk & Zero Reload in Movimento
+
+**Data:** 2026-12-25  
+**Baseline:** `voxy_dh 0.3.0` (commit `7730bee4`, luce/statua/strutture risolti; `2,984` D6 `DHH2` salvati, `25,265` chunk ri-illuminati).
+
+### Nuovi sintomi rilevati in volo Elytra (`21.09.18.png`, `21.09.26.png`, `latest.log`)
+1. **Ricaricamenti continui in movimento**: chunk già visitati si ri-estraggono/ricaricano tornando indietro, il preloader resta in coda per 7.5 min affamando i tile davanti al giocatore, e lo startup del preloader perde 46 s aprendo tutti i 488 `.mca`.
+2. **Sparizione netta al passaggio LOD → chunk reali + tendoni neri pendenti al bordo**: muovendosi verso LOD già salvati, i LOD spariscono prima che compaiano i chunk reali, lasciando squarci di cielo e pareti verticali scure alte 130 blocchi lungo il confine.
+
+### Root Cause confermate (`v0.4.0`)
+- **RC-4A (Priority inversion & starvation)**: `Job::SectionBatch` (`-800,000`) batteva `Job::Section` (`+dist`) e `Job::Save` (`i64::MAX / 2`), bloccando il caricamento dei tile visibili in movimento e impedendo i salvataggi periodici.
+- **RC-4B (`seen.retain` + tempesta di re-mesh)**: `session.seen.retain(|k, _| chunks.contains_key(k))` dimenticava tutti i chunk visitati non appena uscivano dalla render distance; ogni singolo chunk ricevuto ri-meshava tutte le 50–120 sezioni D6/D7 dell'anello anche senza variazioni di maschera.
+- **RC-4C (`is_covered_by_ready` non ricorsivo)**: su split veloci `D8 → 16×D6` (saltando `D7`), controllava solo i 4 figli immediati `D7` e rimuoveva il `D8` prima che i `D6` fossero pronti.
+- **RC-4D (Cutout su `game.world.chunks` invece di `renderer.lod_detail_columns()`)**: i LOD venivano tagliati prima che Horizon avesse meshato/uploadato in GPU il chunk reale.
+- **RC-4E (Cross-fade Bayer 600 ms disabilitato)**: `Some(cutout)` veniva inviato in `queue_lods` prima dei tile ri-meshati e senza `mesh.keep = true`, impedendo sia `Tile::previous` (`StandIn`) in avvicinamento sia `lod_retiring` (`HELD` → fade-out 600 ms) in allontanamento.
+- **RC-4F (`adj_col` ritorna `None` su `cutout(x, z)`)**: creava muri sotterranei verticali da 130 blocchi verso `y = -64` lungo tutto il perimetro del cutout.
+
+### Piano di Fix `v0.4.0`
+1. **Cross-fade nativo Horizon 600 ms + zero tendoni**:
+   - Cutout derivato esclusivamente da `renderer.lod_detail_columns()` (keyed su `renderer.lod_detail_revision()`), filtrato per `in_view_distance` + `overdraw_margin` (default `0`, configurabile `0..=4`).
+   - Maschera cutout per-sezione (`u64` / `u16`): ri-mesha **solo** le sezioni D6/D7 la cui copertura cambia realmente, con `mesh.keep = true` sui tile che toccano o confinano con il cutout.
+   - Consegna atomica di `Some(cutout)` a `renderer.queue_lods` **solo insieme ai tile aggiornati** (quando le mesh di confine pendenti per quella revisione sono pronte, o al più tardi dopo 150 ms) così `StandIn` e `lod_retiring` lavorano in perfetta sincronia.
+   - In `build_quads::adj_col`, restituire `Some(source.column(x, z))` anche per le colonne coperte da `cutout(x, z)` → zero muri verticali sotterranei da 130 blocchi!
+2. **Gerarchia priorità + zero reload sui chunk visitati + startup <0.5 s**:
+   - Priorità coda: `Mesh/Section` visibili in `wanted` (`-2_000_000 + dist`) > `Chunk` live modificati (`-500_000 + dist`) > `Save` periodico (`-100_000`) > `Propagate` (`+d * 1000`) > `SectionBatch` preloader (`+1_000_000 + dist`).
+   - `ingested_chunks: FxHashSet<(i32, i32)>` persistente per tutta la sessione + check `has_chunk_in_d6`: un chunk già visitato non viene mai ri-estratto se torna in render distance, ma solo se `dirty_sections` indica una modifica effettiva.
+   - `is_covered_by_ready` completamente ricorsivo su tutto il sotto-albero di `old` in `wanted` + risveglio immediato delle sezioni `blank` che escono dal cutout.
+   - `MAX_RAM_SECTIONS = 6144` + scrittura diretta su disco per batch Anvil fuori dal raggio visibile (zero eviction delle aree visitate).
+   - Eliminazione dello scan sincrono iniziale dei 488 `.mca`: ordinamento immediato dal nome file `r.x.z.mca` e avvio istantaneo dei worker dai region file più vicini al giocatore.

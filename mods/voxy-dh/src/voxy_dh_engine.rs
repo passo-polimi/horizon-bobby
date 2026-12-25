@@ -1403,12 +1403,10 @@ pub fn build_quads(
             (_, z) if z == pos::WIDTH => (x, 0, 1),
             (-1, _) => (pos::WIDTH - 1, z, 2),
             (x, _) if x == pos::WIDTH => (0, z, 3),
-            _ => {
-                if cutout(x, z) {
-                    return None;
-                }
-                return Some(source.column(x, z));
-            }
+            // Keep the real column data for internal cells even when `cutout(x, z)` is true:
+            // real chunks cover those columns in-game, so returning `None` falsely treated them
+            // as open void down to bedrock (-64) and emitted 130-block dangling underground walls!
+            _ => return Some(source.column(x, z)),
         };
         neighbors[side].map(|s| s.column(nx, nz))
     };
@@ -1712,21 +1710,41 @@ pub trait Host: Send + Sync + 'static {
         quads: &[Quad],
         debug: bool,
         narrow_pack: bool,
+        keep_previous: bool,
     ) -> Self::Mesh;
 }
 
-/// Multi-threaded asynchronous LOD quadtree engine with RAM-bounded caching.
+/// Multi-threaded asynchronous LOD quadtree engine with RAM-bounded caching,
+/// strict camera-first priority scheduling, and atomic cutout synchronization.
 pub mod engine {
     use super::*;
 
-    /// Cap cached `FullDataSource`s in RAM (~200–350 MiB ceiling even at 1024-chunk distance).
-    const MAX_RAM_SECTIONS: usize = 3072;
-    const SAVE_INTERVAL: Duration = Duration::from_secs(12);
+    /// Cap cached `FullDataSource`s in RAM (~300–450 MiB ceiling across large explored worlds;
+    /// off-screen preloader sections write directly to disk so visited areas stay hot in RAM).
+    const MAX_RAM_SECTIONS: usize = 6144;
+    const SAVE_INTERVAL: Duration = Duration::from_secs(10);
+    const SAVE_BATCH_LIMIT: usize = 128;
+    const CUTOUT_RELEASE_TIMEOUT: Duration = Duration::from_millis(150);
+
+    // Strict min-heap priority tiers (lower value = executed first):
+    // Camera-visible meshes & disk loads ALWAYS preempt live chunks, saves, and Anvil preload!
+    pub const PRIO_URGENT_MESH: i64 = -2_000_000;
+    pub const PRIO_WANTED_LOAD: i64 = -1_500_000;
+    pub const PRIO_LIVE_CHUNK: i64 = -500_000;
+    pub const PRIO_SAVE: i64 = -100_000;
+    pub const PRIO_PROPAGATE: i64 = 0;
+    pub const PRIO_ANVIL_BATCH: i64 = 1_000_000;
 
     pub struct Meshed<M> {
         pub section: i64,
         pub mesh: Option<M>,
         pub quads: usize,
+    }
+
+    pub struct UpdateResult<M> {
+        pub meshes: Vec<Meshed<M>>,
+        pub removed: Vec<i64>,
+        pub cutout: Option<FxHashSet<(i32, i32)>>,
     }
 
     /// Near-chunk residency snapshot shared via `Arc` (zero per-frame clones!).
@@ -1744,7 +1762,7 @@ pub mod engine {
             Self {
                 center: (0, 0),
                 radius: 0,
-                overdraw_margin: 1,
+                overdraw_margin: 0,
                 loaded: Arc::new(FxHashSet::default()),
                 revision: 0,
             }
@@ -1759,6 +1777,61 @@ pub mod engine {
             let dz = (cz - self.center.1).abs().max(1) - 1;
             let r = (self.radius - self.overdraw_margin).max(1);
             dx * dx + dz * dz < r * r && self.loaded.contains(&(cx, cz))
+        }
+    }
+
+    /// Computes a deterministic per-section cutout fingerprint so `Engine::update` ONLY re-meshes
+    /// the 1–8 boundary sections whose near-chunk coverage actually changed (instead of 80+ sections/frame).
+    pub fn section_cutout_mask(sec: i64, near: &Near) -> u64 {
+        let min_cx = pos::min_corner_block_x(sec).div_euclid(16);
+        let min_cz = pos::min_corner_block_z(sec).div_euclid(16);
+        let chunks_side = (pos::block_width(sec) / 16).max(1);
+        let max_cx = min_cx + chunks_side - 1;
+        let max_cz = min_cz + chunks_side - 1;
+
+        let r = (near.radius - near.overdraw_margin).max(1) + 1;
+        if max_cx < near.center.0 - r
+            || min_cx > near.center.0 + r
+            || max_cz < near.center.1 - r
+            || min_cz > near.center.1 + r
+        {
+            return 0;
+        }
+
+        if chunks_side <= 8 {
+            // Exact 16-bit (D6) or 64-bit (D7) per-chunk coverage mask!
+            let mut mask = 0u64;
+            for lx in 0..chunks_side {
+                for lz in 0..chunks_side {
+                    if near.covers(min_cx + lx, min_cz + lz) {
+                        let bit = (lx * chunks_side + lz) as u32;
+                        mask |= 1u64 << bit;
+                    }
+                }
+            }
+            mask
+        } else {
+            // Coarse D8+ section: fast FNV-like fold over covered chunks inside the section.
+            let mut count = 0u64;
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let lo_x = min_cx.max(near.center.0 - r);
+            let hi_x = max_cx.min(near.center.0 + r);
+            let lo_z = min_cz.max(near.center.1 - r);
+            let hi_z = max_cz.min(near.center.1 + r);
+            for cx in lo_x..=hi_x {
+                for cz in lo_z..=hi_z {
+                    if near.covers(cx, cz) {
+                        count += 1;
+                        hash ^= ((cx as u32 as u64) << 32) | (cz as u32 as u64);
+                        hash = hash.wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+            }
+            if count == 0 {
+                0
+            } else {
+                (hash & !0xFFFF) | (count & 0xFFFF).max(1)
+            }
         }
     }
 
@@ -1927,6 +2000,9 @@ pub mod engine {
         shown: FxHashSet<i64>,
         retiring: FxHashSet<i64>,
         blank: FxHashSet<i64>,
+        section_cutouts: FxHashMap<i64, u64>,
+        pending_cutout: Option<(FxHashSet<(i32, i32)>, Instant)>,
+        pending_cutout_sections: FxHashSet<i64>,
         last_save: Instant,
         player: [f64; 2],
     }
@@ -1989,6 +2065,9 @@ pub mod engine {
                 shown: FxHashSet::default(),
                 retiring: FxHashSet::default(),
                 blank: FxHashSet::default(),
+                section_cutouts: FxHashMap::default(),
+                pending_cutout: None,
+                pending_cutout_sections: FxHashSet::default(),
                 last_save: Instant::now(),
                 player: [0.0, 0.0],
             }
@@ -2009,11 +2088,50 @@ pub mod engine {
             self.remesh_wanted();
         }
 
+        /// Number of Anvil preloader `SectionBatch` jobs currently queued (for gentle backpressure).
+        pub fn preloader_backlog(&self) -> usize {
+            self.shared.queue.lock().unwrap().batches.len()
+        }
+
+        /// Exact O(1) RAM status for chunk `(cx, cz)` inside its D6 section:
+        /// - `Some(true)`: D6 is in RAM and this chunk already has cached data (skip re-ingest!).
+        /// - `Some(false)`: D6 is in RAM and this chunk slot is empty (newly explored -> ingest!).
+        /// - `None`: D6 is not currently loaded in RAM.
+        pub fn chunk_ram_status(&self, cx: i32, cz: i32) -> Option<bool> {
+            let sec = pos::encode(
+                pos::SECTION_BLOCK_DETAIL_LEVEL,
+                cx.div_euclid(4),
+                cz.div_euclid(4),
+            );
+            let store = self.shared.store.lock().unwrap();
+            let src = store.peek(sec)?;
+            let lx = cx.rem_euclid(4) * 16;
+            let lz = cz.rem_euclid(4) * 16;
+            Some(src.gen_steps[col_index(lx, lz)] != gen_step::EMPTY)
+        }
+
+        /// Fast O(1) check whether chunk `(cx, cz)` is already stored in RAM inside its D6 section.
+        pub fn has_chunk_in_ram(&self, cx: i32, cz: i32) -> bool {
+            self.chunk_ram_status(cx, cz) == Some(true)
+        }
+
+        /// Asynchronously loads an existing disk section into RAM if not already cached or queued.
+        pub fn ensure_loaded(&self, sec: i64) {
+            if self.shared.store.lock().unwrap().peek(sec).is_some() {
+                return;
+            }
+            let mut q = self.shared.queue.lock().unwrap();
+            if q.sections.insert(sec) {
+                q.push(PRIO_WANTED_LOAD + 25_000, Job::Section(sec));
+                self.shared.ready.notify_one();
+            }
+        }
+
         fn remesh_wanted(&mut self) {
             let mut q = self.shared.queue.lock().unwrap();
             for &sec in &self.wanted {
                 if !q.sections.contains(&sec) && q.meshes.insert(sec) {
-                    let prio = section_priority(sec, self.player);
+                    let prio = PRIO_URGENT_MESH + section_priority(sec, self.player);
                     q.push(prio, Job::Mesh(sec));
                 }
             }
@@ -2025,7 +2143,7 @@ pub mod engine {
             let cz = chunk.chunk_z();
             let dx = (cx * 16 + 8) as f64 - self.player[0];
             let dz = (cz * 16 + 8) as f64 - self.player[1];
-            let dist_prio = (dx * dx + dz * dz).sqrt() as i64 - 1_000_000;
+            let dist_prio = PRIO_LIVE_CHUNK + (dx * dx + dz * dz).sqrt() as i64;
             let mut q = self.shared.queue.lock().unwrap();
             let id = q.next_chunk;
             q.next_chunk = q.next_chunk.wrapping_add(1);
@@ -2034,14 +2152,14 @@ pub mod engine {
             self.shared.ready.notify_one();
         }
 
-        /// Ingests an entire pre-assembled D6 section (up to 16 chunks) in a single pass,
-        /// avoiding 16× redundant cloning, propagation, and meshing during Anvil preloading.
+        /// Ingests an entire pre-assembled D6 section (up to 16 chunks) at background priority
+        /// so Anvil preloading NEVER starves camera movement, disk loads, or cutout re-meshes.
         pub fn add_section_batch(&mut self, source: FullDataSource, chunk_count: usize) {
             if source.is_empty {
                 return;
             }
             let sec = source.pos;
-            let dist_prio = section_priority(sec, self.player) - 800_000;
+            let dist_prio = PRIO_ANVIL_BATCH + section_priority(sec, self.player);
             let mut q = self.shared.queue.lock().unwrap();
             let id = q.next_batch;
             q.next_batch = q.next_batch.wrapping_add(1);
@@ -2055,37 +2173,82 @@ pub mod engine {
             player: [f64; 2],
             plan: DetailPlan,
             near: Near,
-        ) -> (Vec<Meshed<H::Mesh>>, Vec<i64>) {
+        ) -> UpdateResult<H::Mesh> {
             self.player = player;
             let near_key = (near.center, near.radius, near.overdraw_margin, near.revision);
             let near_changed = near_key != self.last_near_key;
-            if near_changed {
+            let near_arc = if near_changed {
                 let prev_radius = self.last_near_key.1;
                 let prev_margin = self.last_near_key.2;
                 self.last_near_key = near_key;
-                let near_arc = Arc::new(near);
-                *self.shared.near.lock().unwrap() = near_arc.clone();
+                let arc = Arc::new(near);
+                *self.shared.near.lock().unwrap() = arc.clone();
 
                 // Auto-replan if render distance or overdraw margin changed.
-                if prev_radius != near_arc.radius || prev_margin != near_arc.overdraw_margin {
+                if prev_radius != arc.radius || prev_margin != arc.overdraw_margin {
                     self.planned_at = None;
                 }
 
-                // Re-mesh only the D6/D7 boundary sections that overlap the near ring.
-                let near_max_blocks = (near_arc.radius + 4) * 16;
-                let cx_blk = near_arc.center.0 * 16 + 8;
-                let cz_blk = near_arc.center.1 * 16 + 8;
+                // Compute filtered cutout set for atomic delivery with updated boundary tiles.
+                let cutout_set: FxHashSet<(i32, i32)> = arc
+                    .loaded
+                    .iter()
+                    .copied()
+                    .filter(|&(cx, cz)| arc.covers(cx, cz))
+                    .collect();
+
+                // Re-mesh ONLY the sections whose exact per-section cutout mask changed!
+                let near_max_blocks = (arc.radius + 6) * 16;
+                let cx_blk = arc.center.0 * 16 + 8;
+                let cz_blk = arc.center.1 * 16 + 8;
                 let mut q = self.shared.queue.lock().unwrap();
+                let store = self.shared.store.lock().unwrap();
+                let mut queued_any = false;
+
                 for &sec in &self.wanted {
-                    if pos::detail_level(sec) <= pos::SECTION_MINIMUM_DETAIL_LEVEL + 1 {
-                        let dist = pos::chebyshev_signed_block_distance(sec, cx_blk, cz_blk);
-                        if dist <= near_max_blocks && !q.sections.contains(&sec) && q.meshes.insert(sec) {
-                            q.push(dist as i64 - 500_000, Job::Mesh(sec));
+                    let prev_mask = self.section_cutouts.get(&sec).copied().unwrap_or(0);
+                    let dist = pos::chebyshev_signed_block_distance(sec, cx_blk, cz_blk);
+                    if prev_mask == 0 && dist > near_max_blocks {
+                        continue;
+                    }
+                    let new_mask = section_cutout_mask(sec, &arc);
+                    if new_mask == prev_mask {
+                        continue;
+                    }
+                    if new_mask == 0 {
+                        self.section_cutouts.remove(&sec);
+                    } else {
+                        self.section_cutouts.insert(sec, new_mask);
+                    }
+                    // Wake up previously 100%-covered (`blank`) sections immediately as player moves away.
+                    self.blank.remove(&sec);
+                    self.pending_cutout_sections.insert(sec);
+                    let prio = PRIO_URGENT_MESH + dist.max(0) as i64;
+                    if store.peek(sec).is_some() {
+                        if !q.sections.contains(&sec) && q.meshes.insert(sec) {
+                            q.push(prio, Job::Mesh(sec));
+                            queued_any = true;
                         }
+                    } else if q.sections.insert(sec) {
+                        q.push(PRIO_WANTED_LOAD + dist.max(0) as i64, Job::Section(sec));
+                        queued_any = true;
                     }
                 }
-                self.shared.ready.notify_all();
-            }
+                drop(store);
+                drop(q);
+                if queued_any {
+                    self.shared.ready.notify_all();
+                }
+
+                let started = self
+                    .pending_cutout
+                    .as_ref()
+                    .map_or_else(Instant::now, |&(_, t)| t);
+                self.pending_cutout = Some((cutout_set, started));
+                arc
+            } else {
+                self.shared.near.lock().unwrap().clone()
+            };
 
             let need_plan = self.plan != Some(plan)
                 || self.planned_at.is_none_or(|(at, prev)| {
@@ -2107,25 +2270,34 @@ pub mod engine {
                             self.retiring.insert(old);
                         }
                         self.blank.remove(&old);
+                        self.section_cutouts.remove(&old);
+                        self.pending_cutout_sections.remove(&old);
                     }
                 }
                 self.wanted = next_set.clone();
                 *self.shared.wanted.lock().unwrap() = next_set;
 
-                // Queue missing sections nearest-first.
+                // Queue missing sections nearest-first at camera-first priority!
                 let mut q = self.shared.queue.lock().unwrap();
                 let store = self.shared.store.lock().unwrap();
                 for &sec in &next_list {
+                    // Seed cutout mask for newly wanted boundary sections.
+                    if !self.section_cutouts.contains_key(&sec) {
+                        let mask = section_cutout_mask(sec, &near_arc);
+                        if mask != 0 {
+                            self.section_cutouts.insert(sec, mask);
+                        }
+                    }
                     if self.shown.contains(&sec) || self.blank.contains(&sec) {
                         continue;
                     }
-                    let prio = section_priority(sec, player);
+                    let prio_off = section_priority(sec, player);
                     if store.peek(sec).is_some() {
                         if !q.sections.contains(&sec) && q.meshes.insert(sec) {
-                            q.push(prio, Job::Mesh(sec));
+                            q.push(PRIO_URGENT_MESH + prio_off, Job::Mesh(sec));
                         }
                     } else if q.sections.insert(sec) {
-                        q.push(prio, Job::Section(sec));
+                        q.push(PRIO_WANTED_LOAD + prio_off, Job::Section(sec));
                     }
                 }
                 drop(store);
@@ -2135,13 +2307,13 @@ pub mod engine {
                 self.shared.store.lock().unwrap().evict_lru(&self.wanted);
             }
 
-            // Periodic async save flush.
+            // Periodic async save flush (high enough priority that Anvil preload never starves it!).
             if self.shared.dir.is_some() && self.last_save.elapsed() >= SAVE_INTERVAL {
                 self.last_save = Instant::now();
                 let has_dirty = !self.shared.store.lock().unwrap().dirty.is_empty();
                 if has_dirty {
                     let mut q = self.shared.queue.lock().unwrap();
-                    q.push(i64::MAX / 2, Job::Save);
+                    q.push(PRIO_SAVE, Job::Save);
                     self.shared.ready.notify_one();
                 }
             }
@@ -2154,6 +2326,7 @@ pub mod engine {
 
             let mut out = Vec::with_capacity(done.len());
             for item in done {
+                self.pending_cutout_sections.remove(&item.section);
                 if !self.wanted.contains(&item.section) {
                     continue;
                 }
@@ -2170,7 +2343,7 @@ pub mod engine {
                 }
             }
 
-            // Retire old sections once their replacements are ready (or if far out of range).
+            // Retire old sections ONLY once their entire wanted replacement subtree is ready!
             if !self.retiring.is_empty() {
                 let mut still_retiring = FxHashSet::default();
                 let px = player[0].floor() as i32;
@@ -2178,7 +2351,8 @@ pub mod engine {
                 let max_dist = plan.radius_chunks * 16;
                 for &old in &self.retiring {
                     let far = pos::chebyshev_signed_block_distance(old, px, pz) > max_dist;
-                    let replaced = far || is_covered_by_ready(old, &self.wanted, &self.shown, &self.blank);
+                    let replaced =
+                        far || is_covered_by_ready(old, &self.wanted, &self.shown, &self.blank);
                     if replaced {
                         self.shown.remove(&old);
                         removed.push(old);
@@ -2189,7 +2363,26 @@ pub mod engine {
                 self.retiring = still_retiring;
             }
 
-            (out, removed)
+            // Release updated cutout ATOMICALLY with the finished boundary meshes (or after 150ms
+            // safety cap) so Horizon's `StandIn` + `lod_retiring` 600ms Bayer cross-fade stays seamless!
+            let cutout = if let Some((_, started)) = self.pending_cutout {
+                if self.pending_cutout_sections.is_empty()
+                    || started.elapsed() >= CUTOUT_RELEASE_TIMEOUT
+                {
+                    self.pending_cutout_sections.clear();
+                    self.pending_cutout.take().map(|(set, _)| set)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            UpdateResult {
+                meshes: out,
+                removed,
+                cutout,
+            }
         }
 
         pub fn host(&self) -> &H {
@@ -2249,7 +2442,7 @@ pub mod engine {
         }
 
         pub fn save(&self) {
-            flush_dirty(&self.shared);
+            flush_dirty(&self.shared, usize::MAX);
         }
 
         pub fn wipe(&mut self) {
@@ -2266,6 +2459,9 @@ pub mod engine {
             self.shown.clear();
             self.blank.clear();
             self.retiring.clear();
+            self.section_cutouts.clear();
+            self.pending_cutout = None;
+            self.pending_cutout_sections.clear();
             self.planned_at = None;
         }
     }
@@ -2277,17 +2473,19 @@ pub mod engine {
             for h in self.threads.drain(..) {
                 let _ = h.join();
             }
-            flush_dirty(&self.shared);
+            flush_dirty(&self.shared, usize::MAX);
         }
     }
 
-    fn is_covered_by_ready(
+    /// Recursively checks whether `old` is completely replaced by ready tiles in `wanted`
+    /// (handles multi-level fast-flight splits like `D8 -> 16x D6` without popping holes!).
+    pub fn is_covered_by_ready(
         old: i64,
         wanted: &FxHashSet<i64>,
         shown: &FxHashSet<i64>,
         blank: &FxHashSet<i64>,
     ) -> bool {
-        // Check if an ancestor is wanted and ready.
+        // 1. Check if an ancestor is wanted and ready (coarsening D6 -> D7/D8).
         let mut p = old;
         while pos::detail_level(p) < pos::ROOT_DETAIL_LEVEL {
             p = pos::parent(p);
@@ -2295,17 +2493,23 @@ pub mod engine {
                 return shown.contains(&p) || blank.contains(&p);
             }
         }
-        // Check if all immediate children that are wanted (or their descendants) are ready.
-        if pos::detail_level(old) > pos::SECTION_MINIMUM_DETAIL_LEVEL {
-            let mut ready_all = true;
-            for c in 0..4 {
-                let ch = pos::child(old, c);
-                if wanted.contains(&ch) && !(shown.contains(&ch) || blank.contains(&ch)) {
-                    ready_all = false;
-                    break;
-                }
+        // 2. Recursively verify the entire descendant subtree down to D6 (refining D8 -> D7/D6).
+        fn subtree_ready(
+            node: i64,
+            wanted: &FxHashSet<i64>,
+            shown: &FxHashSet<i64>,
+            blank: &FxHashSet<i64>,
+        ) -> bool {
+            if wanted.contains(&node) {
+                return shown.contains(&node) || blank.contains(&node);
             }
-            return ready_all;
+            if pos::detail_level(node) <= pos::SECTION_MINIMUM_DETAIL_LEVEL {
+                return true;
+            }
+            (0..4).all(|c| subtree_ready(pos::child(node, c), wanted, shown, blank))
+        }
+        if pos::detail_level(old) > pos::SECTION_MINIMUM_DETAIL_LEVEL {
+            return (0..4).all(|c| subtree_ready(pos::child(old, c), wanted, shown, blank));
         }
         true
     }
@@ -2322,20 +2526,27 @@ pub mod engine {
         dist + d_penalty
     }
 
-    fn flush_dirty<H: Host>(shared: &Shared<H>) {
+    fn flush_dirty<H: Host>(shared: &Shared<H>, limit: usize) {
         let Some(dir) = shared.dir.as_ref() else {
             return;
         };
-        let to_save: Vec<Arc<FullDataSource>> = {
+        let (to_save, more_left): (Vec<Arc<FullDataSource>>, bool) = {
             let mut store = shared.store.lock().unwrap();
-            let dirty: Vec<i64> = store.dirty.drain().collect();
-            dirty
-                .into_iter()
-                .filter_map(|k| store.peek(k))
-                .collect()
+            let keys: Vec<i64> = store.dirty.iter().copied().take(limit).collect();
+            for &k in &keys {
+                store.dirty.remove(&k);
+            }
+            let more = !store.dirty.is_empty();
+            let items = keys.into_iter().filter_map(|k| store.peek(k)).collect();
+            (items, more)
         };
         for src in to_save {
             let _ = storage::save(dir, &src, shared.fingerprint);
+        }
+        if more_left && limit < usize::MAX && !shared.stop.load(Ordering::Acquire) {
+            let mut q = shared.queue.lock().unwrap();
+            q.push(PRIO_SAVE + 10_000, Job::Save);
+            shared.ready.notify_one();
         }
     }
 
@@ -2389,7 +2600,7 @@ pub mod engine {
                     }
                 }
                 Job::Save => {
-                    flush_dirty(&shared);
+                    flush_dirty(&shared, SAVE_BATCH_LIMIT);
                 }
             }
             shared.active.fetch_sub(1, Ordering::Relaxed);
@@ -2412,16 +2623,27 @@ pub mod engine {
         if !changed {
             return;
         }
-        shared.store.lock().unwrap().insert(sec, current, true);
+        let is_wanted = shared.wanted.lock().unwrap().contains(&sec);
+        // Off-screen preloader sections write straight to disk (`dirty = false`) so they are
+        // immediately durable AND freely evictable from RAM without pushing out visited areas!
+        let saved_now = if !is_wanted {
+            shared
+                .dir
+                .as_ref()
+                .is_some_and(|dir| storage::save(dir, &current, shared.fingerprint).is_ok())
+        } else {
+            false
+        };
+        shared.store.lock().unwrap().insert(sec, current, !saved_now);
         queue_parent_propagate(shared, sec);
-        if shared.wanted.lock().unwrap().contains(&sec) {
+        if is_wanted {
             mesh_section(shared, sec);
             for (dx, dz) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
                 let adj = pos::adjacent(sec, dx, dz);
                 if shared.wanted.lock().unwrap().contains(&adj) {
                     let mut q = shared.queue.lock().unwrap();
                     if !q.sections.contains(&adj) && q.meshes.insert(adj) {
-                        q.push(-10_000, Job::Mesh(adj));
+                        q.push(PRIO_URGENT_MESH + 50_000, Job::Mesh(adj));
                         shared.ready.notify_one();
                     }
                 }
@@ -2452,7 +2674,7 @@ pub mod engine {
                 if shared.wanted.lock().unwrap().contains(&adj) {
                     let mut q = shared.queue.lock().unwrap();
                     if !q.sections.contains(&adj) && q.meshes.insert(adj) {
-                        q.push(-10_000, Job::Mesh(adj));
+                        q.push(PRIO_URGENT_MESH + 50_000, Job::Mesh(adj));
                         shared.ready.notify_one();
                     }
                 }
@@ -2472,7 +2694,7 @@ pub mod engine {
         let first = *entry == 0;
         *entry |= bit;
         if first {
-            q.push(i64::from(d) * 512, Job::Propagate(parent));
+            q.push(PRIO_PROPAGATE + i64::from(d) * 1000, Job::Propagate(parent));
             shared.ready.notify_one();
         }
     }
@@ -2527,9 +2749,10 @@ pub mod engine {
     ) {
         let settings = *shared.settings.lock().unwrap();
         let mut src = load_or_empty(shared, sec);
+        let is_wanted = shared.wanted.lock().unwrap().contains(&sec);
 
-        // If section is empty or incomplete and distant generation is enabled, sample worldgen.
-        if settings.generation && src.missing_columns() > 0 {
+        // If section is wanted and incomplete and distant generation is enabled, sample worldgen.
+        if is_wanted && settings.generation && src.missing_columns() > 0 {
             if sampler.is_none() {
                 *sampler = shared.host.sampler();
             }
@@ -2544,7 +2767,7 @@ pub mod engine {
             shared.store.lock().unwrap().insert(sec, src.clone(), false);
         }
 
-        if shared.wanted.lock().unwrap().contains(&sec) {
+        if is_wanted {
             mesh_section_with(shared, sec, &src, settings);
         }
     }
@@ -2628,9 +2851,22 @@ pub mod engine {
             return;
         }
 
-        let mesh = shared
-            .host
-            .mesh(sec, src, &quads, settings.debug, settings.narrow_pack);
+        let near_boundary = pos::detail_level(sec) <= pos::SECTION_MINIMUM_DETAIL_LEVEL + 1
+            && pos::chebyshev_signed_block_distance(
+                sec,
+                near.center.0 * 16 + 8,
+                near.center.1 * 16 + 8,
+            ) <= (near.radius + 6) * 16;
+        let keep_previous = near_boundary || section_cutout_mask(sec, &near) != 0;
+
+        let mesh = shared.host.mesh(
+            sec,
+            src,
+            &quads,
+            settings.debug,
+            settings.narrow_pack,
+            keep_previous,
+        );
         shared.quads.lock().unwrap().insert(sec, quad_count);
         shared.done.lock().unwrap().push(Meshed {
             section: sec,

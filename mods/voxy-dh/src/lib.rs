@@ -19,7 +19,7 @@ use std::sync::{
 };
 
 pub const MOD_ID: &str = "voxy_dh";
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.4.0";
 
 /// Supported LOD render distances in chunks.
 pub const DISTANCES: [i32; 6] = [64, 128, 256, 384, 512, 1024];
@@ -59,7 +59,7 @@ impl Default for ConfigSnapshot {
             cave_culling: true,
             narrow_pack_12b: true,
             anvil_preload: true,
-            overdraw_margin: 1,
+            overdraw_margin: 0,
             hud_stats: false,
             debug_colors: false,
         }
@@ -323,7 +323,7 @@ impl Hooks for VoxyDhMod {
             0.0,
             4.0,
             1.0,
-            1.0,
+            0.0,
         ));
         let _ = r.register_setting(SettingSpec::toggle(
             "hud_stats",

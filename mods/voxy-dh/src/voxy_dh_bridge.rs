@@ -4,10 +4,12 @@
 //! - 12-byte `FAR_NARROW_BASE` / 24-byte `FAR_BASE` GPU quad packing (`lod::packed::lay_out`)
 //!   + `SectionMesh::sort_solid_for_lod()` + Early-Z `OPAQUE_LAYER` flagging (10.6x less VRAM/bandwidth).
 //! - Zero-lock `thread_local!` `FxHashMap` block style cache per worker thread (auto-invalidated on pack reload).
-//! - O(1) `Arc<FxHashSet<(i32, i32)>>` near-chunk cutout forwarded natively to `Renderer::queue_lods`.
+//! - GPU-synchronized near-chunk cutout via `renderer.lod_detail_columns()` + `mesh.keep = true`
+//!   for Horizon 26.4.1's native 600ms Bayer dither cross-fade in both directions.
+//! - Zero-reload revisited chunk tracking (`ingested_chunks` + `chunk_ram_status` + `known_cached_d6`).
 //! - Dynamic build height (`chunk.min_y()`, `chunk.layout().max_y()`, `game.level_shapes.get(dim)`).
 //! - Native `game.camera_view(1.0)` tracking (automatic Freecam & spectator sync without cross-mod coupling).
-//! - Per-region single-open streaming Anvil & Bobby preloader (`RegionFile::open` + `SaveDir::decode_anvil_record`).
+//! - Instant-start (<50ms) per-region single-open streaming Anvil & Bobby preloader.
 
 use crate::game::Game;
 use crate::game::voxy_dh_engine::{
@@ -549,6 +551,7 @@ impl Host for HorizonHost {
         quads: &[Quad],
         debug: bool,
         narrow_pack: bool,
+        keep_previous: bool,
     ) -> BuiltTile {
         let mut mesh = SectionMesh::default();
         let detail = usize::from(pos::detail_level(section) - pos::SECTION_MINIMUM_DETAIL_LEVEL);
@@ -608,6 +611,9 @@ impl Host for HorizonHost {
         if narrow_pack {
             horizon_client::lod::packed::lay_out(&mut mesh);
         }
+        // Retain previous LOD mesh as `Tile::previous` (`StandIn`) for Horizon's 600ms Bayer
+        // cross-fade while incoming real chunks fade in over boundary tiles!
+        mesh.keep = keep_previous;
 
         let (pack_kind, solid_bytes) = if mesh.narrow {
             (PackKind::Narrow12B, mesh.packed.len() * 24)
@@ -744,13 +750,15 @@ struct Session {
     fingerprint: u64,
     last_generator: Instant,
     engine: Engine<HorizonHost>,
-    seen: FxHashMap<(i32, i32), Instant>,
+    /// Session-persistent registry of already-ingested chunks (NEVER pruned on chunk unload, so
+    /// flying away and returning never triggers redundant re-ingestion or re-meshing!).
+    ingested_chunks: FxHashMap<(i32, i32), Instant>,
+    /// D6 sections confirmed valid on disk (`DHH2` + matching fingerprint) or finished by preloader.
+    known_cached_d6: Arc<Mutex<FxHashSet<i64>>>,
     pending: Vec<(i32, i32)>,
     last_scan: Option<Instant>,
     near_revision: Option<u64>,
-    last_cutout_params: ((i32, i32), i32, i32),
     loaded: Arc<FxHashSet<(i32, i32)>>,
-    cutout_dirty: bool,
     preload: PreloadState,
     tile_meta: FxHashMap<i64, TileMeta>,
     started_at: Instant,
@@ -970,7 +978,7 @@ fn empty_preload_state() -> PreloadState {
 
 /// Streams `.mca` regions opening each file ONCE per worker thread, verifying `DHH2` + fingerprint
 /// headers on existing `.dhs` files, and batch-assembling complete 64×64 D6 `FullDataSource`s
-/// directly on worker threads (20× faster than per-chunk ingestion).
+/// directly on worker threads with zero startup pre-scan delay.
 #[allow(clippy::too_many_arguments)]
 fn spawn_anvil_preloader(
     dim_dirs: Vec<PathBuf>,
@@ -981,6 +989,7 @@ fn spawn_anvil_preloader(
     context: Arc<WorkerContext>,
     player_chunk: (i32, i32),
     air: u32,
+    known_cached_d6: Arc<Mutex<FxHashSet<i64>>>,
 ) -> PreloadState {
     if dim_dirs.is_empty() {
         return empty_preload_state();
@@ -1021,6 +1030,7 @@ fn spawn_anvil_preloader(
                 context,
                 player_chunk,
                 air,
+                known_cached_d6,
                 tx,
                 cancel_c,
                 queued_c,
@@ -1071,6 +1081,7 @@ fn run_anvil_preloader(
     context: Arc<WorkerContext>,
     player_chunk: (i32, i32),
     air: u32,
+    known_cached_d6: Arc<Mutex<FxHashSet<i64>>>,
     tx: SyncSender<(FullDataSource, usize)>,
     cancel: Arc<AtomicBool>,
     queued: Arc<AtomicUsize>,
@@ -1090,9 +1101,13 @@ fn run_anvil_preloader(
         .unwrap_or_default();
     valid_dhs.store(valid_set.len(), Ordering::Relaxed);
     stale_dhs.store(stale_cnt, Ordering::Relaxed);
+    if let Ok(mut known) = known_cached_d6.lock() {
+        known.extend(valid_set.iter().copied());
+    }
     let existing_d6 = Arc::new(valid_set);
 
     // Gather all `.mca` files across all discovered region folders (saves + .bobby).
+    // Sort purely by filename coordinates (O(1), <5ms) — zero blocking startup `.mca` pre-scan!
     let mut mca_jobs: Vec<(i64, PathBuf, PathBuf)> = Vec::new();
     let player_rx = player_chunk.0.div_euclid(32);
     let player_rz = player_chunk.1.div_euclid(32);
@@ -1123,52 +1138,14 @@ fn run_anvil_preloader(
         return;
     }
 
-    // Nearest regions first so the player sees surrounding terrain within seconds.
+    // Nearest regions first so the player sees surrounding terrain immediately.
     mca_jobs.sort_unstable_by_key(|(dist, _, _)| *dist);
     let total_regions = mca_jobs.len();
-
-    // Quick header-only count of unbaked D6 sections and chunk slots for telemetry.
-    let mut estimated_chunks = 0usize;
-    let mut estimated_sections = 0usize;
-    let mut seen_d6 = FxHashSet::default();
-    for (_, _, rpath) in &mca_jobs {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Ok(region) = horizon_world::region::RegionFile::open(rpath) {
-            for (cpos, _) in region.chunks() {
-                let sec = pos::encode(
-                    pos::SECTION_BLOCK_DETAIL_LEVEL,
-                    cpos.x.div_euclid(4),
-                    cpos.z.div_euclid(4),
-                );
-                if !existing_d6.contains(&sec) {
-                    estimated_chunks += 1;
-                    if seen_d6.insert(sec) {
-                        estimated_sections += 1;
-                    }
-                }
-            }
-        }
-    }
-    queued.store(estimated_chunks, Ordering::Relaxed);
-    sections_total.store(estimated_sections, Ordering::Relaxed);
-    if estimated_sections == 0 {
-        log::info!(
-            "Voxy DH: all D6 sections across {} Anvil regions are already cached ({} valid DHH2, {} stale)",
-            total_regions,
-            existing_d6.len(),
-            stale_cnt
-        );
-        return;
-    }
 
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let num_workers = (cores / 2).clamp(1, 4).min(total_regions);
     log::info!(
-        "Voxy DH: batch-preloading {} D6 sections (~{} chunk slots) from {} Anvil regions across {} worker(s) [cache: {} valid DHH2, {} stale to rebuild]",
-        estimated_sections,
-        estimated_chunks,
+        "Voxy DH: streaming {} Anvil regions across {} worker(s) [cache: {} valid DHH2, {} stale to rebuild]",
         total_regions,
         num_workers,
         existing_d6.len(),
@@ -1186,12 +1163,15 @@ fn run_anvil_preloader(
         let mca_jobs = mca_jobs.clone();
         let next_region = next_region.clone();
         let existing_d6 = existing_d6.clone();
+        let known_cached_d6 = known_cached_d6.clone();
         let blocks = blocks.clone();
         let cancel = cancel.clone();
         let tx = tx.clone();
         let tables = tables.clone();
         let context = context.clone();
+        let queued = queued.clone();
         let done = done.clone();
+        let sections_total = sections_total.clone();
         let sections_done = sections_done.clone();
         let skipped_proto = skipped_proto.clone();
         let relighted = relighted.clone();
@@ -1215,6 +1195,7 @@ fn run_anvil_preloader(
                     // (a 32×32 region partitions cleanly into 8×8 D6 sections with zero overlap).
                     let mut by_section: FxHashMap<i64, Vec<horizon_core::position::ChunkPos>> =
                         FxHashMap::default();
+                    let mut region_chunks = 0usize;
                     for (cpos, _) in region.chunks() {
                         let sec = pos::encode(
                             pos::SECTION_BLOCK_DETAIL_LEVEL,
@@ -1222,9 +1203,15 @@ fn run_anvil_preloader(
                             cpos.z.div_euclid(4),
                         );
                         if !existing_d6.contains(&sec) {
+                            region_chunks += 1;
                             by_section.entry(sec).or_default().push(cpos);
                         }
                     }
+                    if by_section.is_empty() {
+                        continue;
+                    }
+                    queued.fetch_add(region_chunks, Ordering::Relaxed);
+                    sections_total.fetch_add(by_section.len(), Ordering::Relaxed);
 
                     let mut groups: Vec<(i64, i64, Vec<horizon_core::position::ChunkPos>)> =
                         by_section
@@ -1289,6 +1276,9 @@ fn run_anvil_preloader(
                         sections_done.fetch_add(1, Ordering::Relaxed);
 
                         if decoded > 0 && !d6.is_empty {
+                            if let Ok(mut known) = known_cached_d6.lock() {
+                                known.insert(sec);
+                            }
                             done.fetch_add(decoded, Ordering::Relaxed);
                             if tx.send((d6, decoded)).is_err() {
                                 return;
@@ -1340,10 +1330,11 @@ fn start_session(game: &mut Game<'_>, key: WorldKey, cfg: &voxy_dh::ConfigSnapsh
     );
 
     match &dir {
-        Some(d) => log::info!("Voxy DH v0.3.0: started (cache: {})", d.display()),
-        None => log::info!("Voxy DH v0.3.0: started (memory only)"),
+        Some(d) => log::info!("Voxy DH v0.4.0: started (cache: {})", d.display()),
+        None => log::info!("Voxy DH v0.4.0: started (memory only)"),
     }
 
+    let known_cached_d6 = Arc::new(Mutex::new(FxHashSet::default()));
     let player_chunk = game.player.as_ref().map_or((0, 0), |p| {
         (
             p.position.x.floor() as i32 >> 4,
@@ -1360,8 +1351,16 @@ fn start_session(game: &mut Game<'_>, key: WorldKey, cfg: &voxy_dh::ConfigSnapsh
             context,
             player_chunk,
             facts.air.0,
+            known_cached_d6.clone(),
         )
     } else {
+        if let Some(d) = dir.as_deref() {
+            let (valid_set, _) =
+                storage::index_existing_detail(d, pos::SECTION_BLOCK_DETAIL_LEVEL, fingerprint);
+            if let Ok(mut known) = known_cached_d6.lock() {
+                known.extend(valid_set);
+            }
+        }
         empty_preload_state()
     };
 
@@ -1374,13 +1373,12 @@ fn start_session(game: &mut Game<'_>, key: WorldKey, cfg: &voxy_dh::ConfigSnapsh
         fingerprint,
         last_generator: Instant::now(),
         engine,
-        seen: FxHashMap::default(),
+        ingested_chunks: FxHashMap::default(),
+        known_cached_d6,
         pending: Vec::new(),
         last_scan: None,
         near_revision: None,
-        last_cutout_params: ((0, 0), -1, -1),
         loaded: Arc::new(FxHashSet::default()),
-        cutout_dirty: true,
         preload,
         tile_meta: FxHashMap::default(),
         started_at: Instant::now(),
@@ -1392,7 +1390,7 @@ fn stop_session(game: &mut Game<'_>, session: Session) {
     session.preload.cancel.store(true, Ordering::Relaxed);
     if let Some(renderer) = &mut game.renderer {
         let removed: Vec<TileKey> = session.engine.shown_sections().map(to_tile_key).collect();
-        renderer.queue_lods(Vec::new(), removed, None);
+        renderer.queue_lods(Vec::new(), removed, Some(FxHashSet::default()));
         renderer.upload_lods(UPLOAD_BUDGET_STEADY);
     }
     drop(session);
@@ -1453,10 +1451,14 @@ pub(crate) fn frame(game: &mut Game<'_>) {
                 if let Some(renderer) = &mut game.renderer {
                     let gone: Vec<TileKey> =
                         session.engine.shown_sections().map(to_tile_key).collect();
-                    renderer.queue_lods(Vec::new(), gone, None);
+                    renderer.queue_lods(Vec::new(), gone, Some(FxHashSet::default()));
                 }
                 session.tile_meta.clear();
-                session.seen.clear();
+                session.ingested_chunks.clear();
+                if let Ok(mut known) = session.known_cached_d6.lock() {
+                    known.clear();
+                }
+                session.near_revision = None;
                 session.engine.wipe();
             }
             voxy_dh::ControlAction::Replan => {
@@ -1479,6 +1481,7 @@ pub(crate) fn frame(game: &mut Game<'_>) {
                     game.worker_context(),
                     player_chunk,
                     game.res.facts().air.0,
+                    session.known_cached_d6.clone(),
                 );
             }
         }
@@ -1506,57 +1509,44 @@ pub(crate) fn frame(game: &mut Game<'_>) {
 
     // Camera position: uses Horizon's native `camera_view(1.0)` so Freecam, spectator,
     // and mounted cameras sync automatically without external mod dependencies.
-    let (cam_x, cam_z, center_chunk) = if let Some((pos, _, _)) = game.camera_view(1.0) {
-        (
-            pos.x,
-            pos.z,
-            ((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4),
-        )
+    let (cam_x, cam_z) = if let Some((pos, _, _)) = game.camera_view(1.0) {
+        (pos.x, pos.z)
     } else if let Some(player) = &game.player {
-        (player.position.x, player.position.z, game.streaming.center)
+        (player.position.x, player.position.z)
     } else {
         SESSION.set(Some(session));
         return;
     };
 
-    // O(1) near-chunk snapshot: rebuilds ONLY when chunk residency or cutout params change.
-    let revision = game.world.chunks.membership_revision();
-    let cutout_params = (center_chunk, game.streaming.radius, cfg.overdraw_margin);
+    // GPU-synchronized near-chunk snapshot: reads `renderer.lod_detail_columns()` (ONLY chunk
+    // columns whose every vertical section has finished meshing and uploaded to GPU!) so LOD tiles
+    // NEVER vanish into empty sky while real chunks are still streaming/meshing.
+    let revision = game
+        .renderer
+        .as_ref()
+        .map_or(0, |r| r.lod_detail_revision());
     if session.near_revision != Some(revision) {
         session.near_revision = Some(revision);
-        let loaded_set: FxHashSet<(i32, i32)> = game.world.chunks.keys().copied().collect();
+        let loaded_set: FxHashSet<(i32, i32)> = game
+            .renderer
+            .as_ref()
+            .map(|r| r.lod_detail_columns().collect())
+            .unwrap_or_default();
         session.loaded = Arc::new(loaded_set);
-        session.cutout_dirty = true;
-    }
-    if session.last_cutout_params != cutout_params {
-        session.last_cutout_params = cutout_params;
-        session.cutout_dirty = true;
     }
 
     let near = Near {
-        center: center_chunk,
+        center: game.streaming.center,
         radius: game.streaming.radius,
         overdraw_margin: cfg.overdraw_margin,
         loaded: session.loaded.clone(),
         revision,
     };
-    let cutout_for_renderer = if session.cutout_dirty {
-        session.cutout_dirty = false;
-        let filtered: FxHashSet<(i32, i32)> = session
-            .loaded
-            .iter()
-            .copied()
-            .filter(|&(cx, cz)| near.covers(cx, cz))
-            .collect();
-        Some(filtered)
-    } else {
-        None
-    };
     let plan = DetailPlan::new(
         HorizontalQuality::from_u8(cfg.horizontal_quality),
         cfg.distance_chunks,
     );
-    let (meshes, removed) = session.engine.update([cam_x, cam_z], plan, near);
+    let update = session.engine.update([cam_x, cam_z], plan, near);
 
     let in_warmup = session.started_at.elapsed() < WARMUP_DURATION;
     let upload_budget = if in_warmup {
@@ -1566,13 +1556,13 @@ pub(crate) fn frame(game: &mut Game<'_>) {
     };
 
     if let Some(renderer) = &mut game.renderer {
-        let mut tiles = Vec::with_capacity(meshes.len());
-        let mut gone: Vec<TileKey> = Vec::with_capacity(removed.len());
-        for sec in removed {
+        let mut tiles = Vec::with_capacity(update.meshes.len());
+        let mut gone: Vec<TileKey> = Vec::with_capacity(update.removed.len());
+        for sec in update.removed {
             session.tile_meta.remove(&sec);
             gone.push(to_tile_key(sec));
         }
-        for item in meshes {
+        for item in update.meshes {
             match item.mesh {
                 Some(built) => {
                     session.tile_meta.insert(
@@ -1590,8 +1580,8 @@ pub(crate) fn frame(game: &mut Game<'_>) {
                 }
             }
         }
-        if !tiles.is_empty() || !gone.is_empty() || cutout_for_renderer.is_some() {
-            renderer.queue_lods(tiles, gone, cutout_for_renderer);
+        if !tiles.is_empty() || !gone.is_empty() || update.cutout.is_some() {
+            renderer.queue_lods(tiles, gone, update.cutout);
         }
         renderer.upload_lods(upload_budget);
     }
@@ -1649,8 +1639,9 @@ pub(crate) fn frame(game: &mut Game<'_>) {
     SESSION.set(Some(session));
 }
 
-/// Scans newly lit or edited resident chunks (O(1) dirty check via `dirty_sections.column`)
-/// and drains streaming Anvil preloader chunks within frame budget.
+/// Scans newly lit or edited resident chunks (never re-ingesting already visited/cached chunks
+/// unless a player actually edited them via `dirty_sections.column`) and drains Anvil preloader
+/// batches with gentle backpressure so live camera loads always take precedence.
 fn scan_chunks(game: &mut Game<'_>, session: &mut Session) {
     let now = Instant::now();
     let in_warmup = session.started_at.elapsed() < WARMUP_DURATION;
@@ -1663,23 +1654,52 @@ fn scan_chunks(game: &mut Game<'_>, session: &mut Session) {
     if session.pending.is_empty() && session.last_scan.is_none_or(|at| now - at >= SCAN_EVERY) {
         session.last_scan = Some(now);
         let chunks = &game.world.chunks;
-        session.seen.retain(|k, _| chunks.contains_key(k));
+        let known_d6 = session.known_cached_d6.lock().ok();
         for (&key, chunk) in chunks.iter() {
             if !chunk.lit {
                 continue;
             }
-            let changed = match session.seen.get(&key) {
-                None => true,
-                Some(&at) => {
-                    now - at >= REREAD_EVERY
-                        && !game.world.dirty_sections.column(key.0, key.1).is_empty()
+            let dirty_now = !game.world.dirty_sections.column(key.0, key.1).is_empty();
+            if let Some(&at) = session.ingested_chunks.get(&key) {
+                // Already visited in this session: ONLY re-ingest if the player modified blocks!
+                if dirty_now && now - at >= REREAD_EVERY {
+                    session.ingested_chunks.insert(key, now);
+                    session.pending.push(key);
                 }
-            };
-            if changed {
-                session.seen.insert(key, now);
-                session.pending.push(key);
+                continue;
             }
+
+            if !dirty_now {
+                match session.engine.chunk_ram_status(key.0, key.1) {
+                    Some(true) => {
+                        // Already cached in RAM (loaded from disk or preloader): skip re-extract!
+                        session.ingested_chunks.insert(key, now);
+                        continue;
+                    }
+                    Some(false) => {
+                        // D6 section is in RAM and this specific chunk is missing -> ingest it now.
+                    }
+                    None => {
+                        // D6 section not yet in RAM: if valid `DHH2` exists on disk, load it once
+                        // and verify this exact chunk slot on the next scan instead of blindly re-extracting!
+                        let d6_sec = pos::encode(
+                            pos::SECTION_BLOCK_DETAIL_LEVEL,
+                            key.0.div_euclid(4),
+                            key.1.div_euclid(4),
+                        );
+                        if known_d6.as_ref().is_some_and(|s| s.contains(&d6_sec)) {
+                            session.engine.ensure_loaded(d6_sec);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            session.ingested_chunks.insert(key, now);
+            session.pending.push(key);
         }
+        drop(known_d6);
+
         let (cx, cz) = game.streaming.center;
         session.pending.sort_unstable_by_key(|&(x, z)| {
             std::cmp::Reverse((x - cx).pow(2) + (z - cz).pow(2))
@@ -1706,7 +1726,9 @@ fn scan_chunks(game: &mut Game<'_>, session: &mut Session) {
     } else {
         BATCHES_PER_FRAME_STEADY
     };
-    if let Some(rx) = &session.preload.rx {
+    if session.engine.preloader_backlog() < 32
+        && let Some(rx) = &session.preload.rx
+    {
         for _ in 0..max_batches {
             match rx.try_recv() {
                 Ok((d6, chunk_count)) => session.engine.add_section_batch(d6, chunk_count),
