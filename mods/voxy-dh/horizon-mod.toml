@@ -1,0 +1,44 @@
+id = "voxy_dh"
+name = "Voxy DH (Super-Optimized)"
+version = "0.2.0"
+description = "Super-optimized Voxy / Distant Horizons hybrid LOD engine for Horizon 26.4.1: 12-byte narrow GPU quad packing, Early-Z opaque pass, Voxy vertical RLE compression, zero-lock per-worker meshing, O(1) near cutouts, Freecam camera sync, and streaming Anvil/Bobby preloader."
+authors = ["passo"]
+license = "LGPL-3.0-or-later"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.4.1"
+horizon = "ee172b7b26ebc080a62d0914363e5e3c4de68c84"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
+
+[[native.module]]
+id = "engine"
+file = "crates/horizon-client/src/game.rs"
+name = "voxy_dh_engine"
+source = "src/voxy_dh_engine.rs"
+
+[[native.module]]
+id = "bridge"
+file = "crates/horizon-client/src/game.rs"
+name = "voxy_dh_bridge"
+source = "src/voxy_dh_bridge.rs"
+
+[[native.mixin]]
+id = "frame_pre"
+target = "horizon_client::game::native_hooks::render_frame_pre::Game<'_>::native_render_frame_pre"
+kind = "HEAD"
+helper = "src/mixins/frame_pre.rs"
+bindings = [
+  { name = "game", ty = "&mut crate::game::Game<'_>", value = "&mut *self" },
+]
+
+[[native.mixin]]
+id = "terrain_distance"
+target = "horizon_client::game::render_settings::Game<'_>::terrain_distance"
+kind = "RETURN"
+helper = "src/mixins/terrain_distance.rs"
+bindings = [
+  { name = "value", ty = "i32", value = "$value" },
+]

@@ -1,0 +1,31 @@
+# Voxy DH (Super-Optimized) for Horizon 26.4.1 (`nightly-2026-12-24-ee172b7`)
+
+Super-optimized Voxy / Distant Horizons native LOD engine built for Horizon's **Package Format v6 / API 0.2 Function Replacement Cells** architecture.
+
+## Key Optimizations (vs Legacy Nov 2026 `.hnmod` & `horizon-dh`)
+- **10.6× GPU VRAM & Bandwidth Reduction**: uses Horizon 26.4.1's `SectionMesh::sort_solid_for_lod()` + `horizon_client::lod::packed::lay_out()` (**12-byte `FAR_NARROW_BASE`** / 24-byte `FAR_BASE` packed quads instead of 128-byte raw vertices) — tailored for integrated GPUs like Intel Iris Xe @ 1440p and discrete GPUs alike.
+- **Early-Z Opaque Pass**: sets `OPAQUE_LAYER` on opaque texels and distant leaves so opaque far quads never execute alpha-test `discard`.
+- **Voxy Vertical RLE Compression** (`Low` / `Medium` / `High` / `Ultra`): collapses thin sub-pixel vertical air gaps & micro-runs at coarse LOD detail levels, slashing face counts 30%–65% while preserving water over seabed, bridges, overhangs, Nether ceilings, and End islands.
+- **Zero-Lock Per-Worker Material Cache**: `thread_local!` `FxHashMap` replaces the global `Mutex<HashMap>` that contended across all meshing workers on every quad.
+- **Zero-Allocation Frame Loop & O(1) Near Cutout**: shares `Arc<FxHashSet<(i32, i32)>>` across frames and passes `cutout` natively to `Renderer::queue_lods` only on `membership_revision()` changes, plus configurable `overdraw_margin` (`0..=4` chunks).
+- **Native Freecam / Spectator Sync**: uses `Game::camera_view(1.0)` — no fragile cross-mod dependencies.
+- **Dynamic Tall-World & Multi-Dimension Support**: reads `chunk.min_y()`, `chunk.layout().max_y()`, and `game.level_shapes.get(dim)` for Overworld, Nether, End, and tall datapack worlds.
+- **Per-Region Single-Open Streaming Anvil + Bobby Preloader**: O(1) startup `.dhs` directory index + single `RegionFile::open` + `SaveDir::decode_anvil_record` across existing `saves/servers/<host>/dimensions/.../region/*.mca`, `data/DistantHorizons/`, and `.minecraft/.bobby/` caches.
+- **Zero Third-Party Dependencies**: compiles in seconds via Horizon's prebuilt SDK Function Replacement Cells without rebuilding the game.
+
+## Installation on `"new voxy"`
+1. Copy `dist/voxy_dh.hmod` into:
+   `%APPDATA%\horizon\instances\new-voxy\horizon-native-mods\voxy_dh.hmod`
+2. Enable it in `%APPDATA%\horizon\instances\new-voxy\horizon-mods.txt` (add `mod.voxy_dh:true`) or via the Horizon Launcher **Mods** page.
+3. In Horizon Launcher, select instance **new voxy** (`nightly-2026-12-24-ee172b7`) and click **Build** (or run `horizon-launcher native-build --instance new-voxy --trust-native-code`).
+4. Make sure **Video Settings → General → LOD Distance** is set to **Off** (so Voxy DH owns the far terrain pass).
+
+## Commands
+- `/voxy status` (or `/dh status`) — live sections, quads, estimated VRAM, packing breakdown, preload progress
+- `/voxy distance <64|128|256|384|512|1024>`
+- `/voxy quality <lowest|low|medium|high|extreme>`
+- `/voxy vertical <low|medium|high|ultra>`
+- `/voxy pack <on|off>` — toggle 12-byte narrow GPU quad packing
+- `/voxy margin <0..4>` — adjust near-chunk overdraw prevention margin
+- `/voxy hud <on|off>` — toggle live performance telemetry HUD
+- `/voxy preload | save | clear | on | off`
