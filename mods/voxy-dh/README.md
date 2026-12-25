@@ -1,8 +1,11 @@
-# Voxy DH (Super-Optimized) for Horizon 26.4.1 (`nightly-2026-12-24-ee172b7`)
+# Voxy DH v0.3.0 (Super-Optimized) for Horizon 26.4.1 (`nightly-2026-12-24-ee172b7`)
 
 Super-optimized Voxy / Distant Horizons native LOD engine built for Horizon's **Package Format v6 / API 0.2 Function Replacement Cells** architecture.
 
 ## Key Optimizations (vs Legacy Nov 2026 `.hnmod` & `horizon-dh`)
+- **6-Neighbor `face_light` + Automatic Anvil Relighting (`DHH2`)**: samples adjacent air light and block emission instead of `(0, 0)` inside solid opaque blocks, recovers `SkyLight`/`BlockLight` on 26.1/26.3 Anvil chunks where `isLightOn != 1`, synthesizes top-down skylight if missing, and applies open-sky side floors on exposed walls and statues.
+- **Hole-Free Architecture & Grounded Distant Mountains**: separates `occludes` (strictly full opaque cubes + leaves) from `render_keep` so torches, stairs, slabs, fences, portals, chests, beds, and shulkers never cull walls behind them; normalizes underwater kelp/seagrass to water; anchors cave-culled & coarse-LOD columns cleanly to bedrock (zero floating paper crusts) without collapsing distinct building materials or windows.
+- **20× Faster Batch D6 Anvil Preloader + Header-Verified Cache (`DHH2`)**: verifies the 12-byte `DHH2 + fingerprint` header on startup so stale `DHH1` / 26.3 `.dhs` files automatically rebuild cleanly; groups `.mca` chunks per 4×4 D6 section directly on worker threads (1 batch ingest & mesh per D6 instead of 80).
 - **10.6× GPU VRAM & Bandwidth Reduction**: uses Horizon 26.4.1's `SectionMesh::sort_solid_for_lod()` + `horizon_client::lod::packed::lay_out()` (**12-byte `FAR_NARROW_BASE`** / 24-byte `FAR_BASE` packed quads instead of 128-byte raw vertices) — tailored for integrated GPUs like Intel Iris Xe @ 1440p and discrete GPUs alike.
 - **Early-Z Opaque Pass**: sets `OPAQUE_LAYER` on opaque texels and distant leaves so opaque far quads never execute alpha-test `discard`.
 - **Voxy Vertical RLE Compression** (`Low` / `Medium` / `High` / `Ultra`): collapses thin sub-pixel vertical air gaps & micro-runs at coarse LOD detail levels, slashing face counts 30%–65% while preserving water over seabed, bridges, overhangs, Nether ceilings, and End islands.

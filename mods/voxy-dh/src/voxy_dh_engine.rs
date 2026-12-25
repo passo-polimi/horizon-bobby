@@ -280,11 +280,23 @@ pub mod material {
     pub const SNOW: u8 = 6;
     pub const SAND: u8 = 7;
     pub const ILLUMINATED: u8 = 8;
+    pub const PORTAL: u8 = 9;
+    pub const GLASS: u8 = 10;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BlockInfo {
     pub air: bool,
+    /// Whether this block should be kept in LOD columns (false for air & tiny ground clutter).
+    pub render_keep: bool,
+    /// Whether this block fills its full 1×1×1 cube opaquely and may cull adjacent faces.
+    /// MUST be false for partial/cutout/translucent/architectural blocks (torches, stairs,
+    /// slabs, fences, walls, signs, doors, bars, glass, portals) so walls behind them never hole.
+    pub occludes: bool,
+    /// Non-kept waterlogged/underwater vegetation (kelp, seagrass) normalized to `water_state`.
+    pub watery: bool,
+    /// Block light emission (0..=15).
+    pub emission: u8,
     pub opacity: u8,
     pub solid: bool,
     pub liquid: bool,
@@ -296,6 +308,8 @@ pub struct BlockInfo {
 
 pub struct BlockTable {
     pub states: Vec<BlockInfo>,
+    /// Canonical `minecraft:water` state id used to replace `watery` underwater blocks.
+    pub water_state: u32,
 }
 
 impl BlockTable {
@@ -491,7 +505,7 @@ impl FullDataSource {
                 // while averaging top lighting across the footprint to avoid sparkle noise.
                 let ix0 = ox * ratio;
                 let iz0 = oz * ratio;
-                let step_stride = (ratio / 2).max(1);
+                let step_stride = if ratio <= 4 { 1 } else { (ratio / 4).max(1) };
                 let mut ix = ix0;
                 while ix < (ix0 + ratio).min(pos::WIDTH) {
                     let mut iz = iz0;
@@ -572,21 +586,67 @@ pub trait ChunkView: Send {
     fn state(&self, x: i32, y: i32, z: i32) -> u32;
     fn biome(&self, x: i32, y: i32, z: i32) -> u16;
     fn light(&self, x: i32, y: i32, z: i32) -> (u8, u8);
+
+    /// Whether the chunk has valid stored lighting (false for unlit Anvil chunks lacking SkyLight).
+    fn is_lit(&self) -> bool {
+        true
+    }
+
+    /// Whether this dimension has sky light (true in Overworld, false in Nether/End).
+    fn has_sky_light(&self) -> bool {
+        true
+    }
+
+    /// Samples visible surface lighting for `(x, y, z)` by taking the max `(sky, block)` across
+    /// the cell itself and its 6 orthogonal neighbors, matching Horizon's `lod::face_light`.
+    /// Solid opaque blocks store `(0, 0)` internally in Minecraft; their lit faces read from the
+    /// adjacent air cells.
+    fn face_light(&self, x: i32, y: i32, z: i32, emission: u8) -> (u8, u8) {
+        let min_y = self.min_build_height();
+        let max_y = self.max_build_height();
+        let (mut sky, mut blk) = self.light(x, y, z);
+        blk = blk.max(emission & 15);
+        for (dx, dy, dz) in [
+            (0, 1, 0),
+            (0, -1, 0),
+            (-1, 0, 0),
+            (1, 0, 0),
+            (0, 0, -1),
+            (0, 0, 1),
+        ] {
+            let nx = x + dx;
+            let nz = z + dz;
+            if !(0..16).contains(&nx) || !(0..16).contains(&nz) {
+                continue;
+            }
+            let ny = y + dy;
+            if ny >= max_y {
+                if self.has_sky_light() {
+                    sky = 15;
+                }
+                continue;
+            }
+            if ny < min_y {
+                continue;
+            }
+            let (ns, nb) = self.light(nx, ny, nz);
+            sky = sky.max(ns);
+            blk = blk.max(nb);
+        }
+        (sky & 15, blk & 15)
+    }
 }
 
-/// Converts a single 16×16 chunk into a 64×64 D6 `FullDataSource` (only its 16×16 quadrant populated).
-pub fn create_from_chunk(chunk: &dyn ChunkView, blocks: &BlockTable) -> FullDataSource {
+/// Extracts a single 16×16 chunk directly into its 16×16 quadrant of a 64×64 D6 `FullDataSource`.
+/// Avoids allocating an intermediate `FullDataSource` during batch Anvil preloading.
+pub fn fill_from_chunk(source: &mut FullDataSource, chunk: &dyn ChunkView, blocks: &BlockTable) {
     let cx = chunk.chunk_x();
     let cz = chunk.chunk_z();
-    let sec_pos = pos::encode(
-        pos::SECTION_BLOCK_DETAIL_LEVEL,
-        cx.div_euclid(4),
-        cz.div_euclid(4),
-    );
-    let mut source = FullDataSource::empty(sec_pos);
     let min_build = chunk.min_build_height();
     let max_build = chunk.max_build_height();
     let min_non_empty = chunk.min_non_empty_height().max(min_build);
+    let lit = chunk.is_lit();
+    let has_sky = chunk.has_sky_light();
 
     let off_x = (cx.rem_euclid(4)) * 16;
     let off_z = (cz.rem_euclid(4)) * 16;
@@ -598,25 +658,77 @@ pub fn create_from_chunk(chunk: &dyn ChunkView, blocks: &BlockTable) -> FullData
                 continue;
             }
             let mut col = Vec::with_capacity(8);
-            let mut y = top - 1;
-            let mut cur_state = chunk.state(lx, y, lz);
-            let mut cur_biome = chunk.biome(lx, y, lz);
-            let (mut cur_sky, mut cur_blk) = chunk.light(lx, y, lz);
-            let mut run_top = y + 1;
+            let mut sky_above: u8 = if has_sky { 15 } else { 0 };
 
-            // Scan top-down building vertical RLE spans (top-most first).
-            while y > min_non_empty {
-                y -= 1;
-                let st = chunk.state(lx, y, lz);
+            // Active non-air run state (top-down).
+            let mut run_active = false;
+            let mut cur_state = 0u32;
+            let mut cur_biome = 0u16;
+            let mut cur_sky = 0u8;
+            let mut cur_blk = 0u8;
+            let mut run_top = top;
+
+            for y in (min_non_empty..top).rev() {
+                let raw_state = chunk.state(lx, y, lz);
+                let mut info = blocks.get(raw_state);
+                let st = if info.watery && blocks.water_state != 0 {
+                    info = blocks.get(blocks.water_state);
+                    blocks.water_state
+                } else {
+                    raw_state
+                };
+
+                if info.air || !info.render_keep {
+                    // Air / skipped micro-clutter closes any active solid run cleanly.
+                    if run_active {
+                        let bottom = y + 1;
+                        let height = run_top - bottom;
+                        if height > 0 {
+                            let id = source.mapping.add_if_not_present(cur_biome, cur_state);
+                            if let Some(pt) = full_point::encode(
+                                id,
+                                height,
+                                bottom - min_build,
+                                cur_blk,
+                                cur_sky,
+                            ) {
+                                col.push(pt);
+                            }
+                        }
+                        run_active = false;
+                    }
+                    continue;
+                }
+
                 let bio = chunk.biome(lx, y, lz);
-                let (sky, blk) = chunk.light(lx, y, lz);
-                let same = st == cur_state && bio == cur_biome && sky == cur_sky && blk == cur_blk;
-                if !same {
+                let (sky, blk) = if lit {
+                    chunk.face_light(lx, y, lz, info.emission)
+                } else {
+                    let s = sky_above;
+                    let atten = if info.occludes {
+                        15
+                    } else if info.liquid || info.material == material::LEAVES {
+                        info.opacity.clamp(1, 4)
+                    } else {
+                        0
+                    };
+                    sky_above = sky_above.saturating_sub(atten);
+                    (s, info.emission & 15)
+                };
+
+                if run_active
+                    && st == cur_state
+                    && bio == cur_biome
+                    && sky == cur_sky
+                    && blk == cur_blk
+                {
+                    continue;
+                }
+
+                if run_active {
                     let bottom = y + 1;
                     let height = run_top - bottom;
-                    let info = blocks.get(cur_state);
-                    // Skip leading air at the very top of the column.
-                    if !col.is_empty() || !info.air {
+                    if height > 0 {
                         let id = source.mapping.add_if_not_present(cur_biome, cur_state);
                         if let Some(pt) =
                             full_point::encode(id, height, bottom - min_build, cur_blk, cur_sky)
@@ -624,37 +736,47 @@ pub fn create_from_chunk(chunk: &dyn ChunkView, blocks: &BlockTable) -> FullData
                             col.push(pt);
                         }
                     }
-                    cur_state = st;
-                    cur_biome = bio;
-                    cur_sky = sky;
-                    cur_blk = blk;
-                    run_top = bottom;
+                }
+                run_active = true;
+                cur_state = st;
+                cur_biome = bio;
+                cur_sky = sky;
+                cur_blk = blk;
+                run_top = y + 1;
+            }
+
+            if run_active {
+                let height = run_top - min_non_empty;
+                if height > 0 {
+                    let id = source.mapping.add_if_not_present(cur_biome, cur_state);
+                    if let Some(pt) = full_point::encode(
+                        id,
+                        height,
+                        min_non_empty - min_build,
+                        cur_blk,
+                        cur_sky,
+                    ) {
+                        col.push(pt);
+                    }
                 }
             }
-            // Final run down to min_non_empty.
-            let height = run_top - min_non_empty;
-            let info = blocks.get(cur_state);
-            if (!col.is_empty() || !info.air) && height > 0 {
-                let id = source.mapping.add_if_not_present(cur_biome, cur_state);
-                if let Some(pt) =
-                    full_point::encode(id, height, min_non_empty - min_build, cur_blk, cur_sky)
-                {
-                    col.push(pt);
-                }
-            }
-            // Trim trailing air runs at the bottom.
-            while let Some(&last) = col.last() {
-                if blocks.get(source.mapping.state(full_point::id(last))).air {
-                    col.pop();
-                } else {
-                    break;
-                }
-            }
+
             if !col.is_empty() {
                 source.set_column(off_x + lx, off_z + lz, col, gen_step::LIGHT);
             }
         }
     }
+}
+
+/// Converts a single 16×16 chunk into a 64×64 D6 `FullDataSource` (only its 16×16 quadrant populated).
+pub fn create_from_chunk(chunk: &dyn ChunkView, blocks: &BlockTable) -> FullDataSource {
+    let sec_pos = pos::encode(
+        pos::SECTION_BLOCK_DETAIL_LEVEL,
+        chunk.chunk_x().div_euclid(4),
+        chunk.chunk_z().div_euclid(4),
+    );
+    let mut source = FullDataSource::empty(sec_pos);
+    fill_from_chunk(&mut source, chunk, blocks);
     source
 }
 
@@ -791,15 +913,15 @@ impl VerticalQuality {
         }
     }
 
-    /// Max layers kept per column at a given detail level (keeps surface + water/overhangs).
+    /// Max layers kept per column at a given detail level (keeps surface + water/overhangs/builds).
     #[inline]
     pub fn max_layers(self, detail_level: u8) -> usize {
         let d = detail_level.saturating_sub(pos::SECTION_MINIMUM_DETAIL_LEVEL);
         match self {
             Self::Ultra => 64,
-            Self::High => if d == 0 { 24 } else if d == 1 { 12 } else { 6 },
-            Self::Medium => if d == 0 { 16 } else if d == 1 { 8 } else { 4 },
-            Self::Low => if d == 0 { 8 } else { 3 },
+            Self::High => if d == 0 { 32 } else if d == 1 { 16 } else if d == 2 { 8 } else { 6 },
+            Self::Medium => if d == 0 { 24 } else if d == 1 { 12 } else if d == 2 { 6 } else { 4 },
+            Self::Low => if d == 0 { 12 } else if d == 1 { 6 } else { 3 },
         }
     }
 }
@@ -878,7 +1000,7 @@ impl DetailPlan {
     }
 }
 
-/// Compact 64-bit renderable vertical interval (after cave culling & Voxy vertical compression).
+/// Compact renderable vertical interval (after cave culling & Voxy vertical compression).
 #[derive(Clone, Copy, Debug)]
 pub struct RenderSpan {
     pub y_min: i16,
@@ -888,6 +1010,8 @@ pub struct RenderSpan {
     pub block: u8,
     pub material: u8,
     pub alpha: u8,
+    /// True ONLY for full opaque cubes (+ leaves) that may safely cull adjacent faces.
+    pub occludes: bool,
 }
 
 impl RenderSpan {
@@ -915,7 +1039,8 @@ pub struct RenderSettings {
     pub vertical_quality: VerticalQuality,
 }
 
-/// Builds a renderable column from raw RLE points, applying cave culling and Voxy vertical compression.
+/// Builds a renderable column from raw RLE points, applying cave culling and Voxy vertical compression
+/// without ever slicing distant hills into floating paper crusts or merging distinct building blocks.
 pub fn build_render_column(
     full: &[u64],
     mapping: &IdMap,
@@ -928,7 +1053,7 @@ pub fn build_render_column(
     }
     let gap_merge = settings.vertical_quality.merge_gap_blocks(detail_level);
     let max_layers = settings.vertical_quality.max_layers(detail_level);
-    let cave_rel = settings.cave_culling_height - settings.min_y;
+    let cave_rel = (settings.cave_culling_height - settings.min_y).max(0);
 
     let mut spans: Vec<RenderSpan> = Vec::with_capacity(full.len().min(max_layers));
     let mut seen_opaque_surface = false;
@@ -937,7 +1062,7 @@ pub fn build_render_column(
         let id = full_point::id(p);
         let state = mapping.state(id);
         let info = blocks.get(state);
-        if info.air {
+        if info.air || !info.render_keep {
             continue;
         }
         let y_min = full_point::bottom_y(p);
@@ -945,39 +1070,74 @@ pub fn build_render_column(
         if y_max <= y_min {
             continue;
         }
-        // Overworld cave culling: once we've hit an opaque surface above cave_culling_height,
-        // discard subterranean runs strictly below it.
-        if settings.cave_culling && seen_opaque_surface && y_max <= cave_rel {
-            break;
-        }
         let sky = full_point::sky_light(p);
         let blk = full_point::block_light(p);
 
-        // Voxy vertical RLE compression: merge contiguous or tiny-gap runs of identical
-        // material/opacity or collapse tiny buried runs at coarse LOD levels.
+        // Overworld cave culling: once an opaque surface is found and we reach `y_max <= cave_rel`,
+        // anchor the underground rock solidly down to `0` (`min_y`) so hillsides/cliffs never expose
+        // hollow voids underneath, while preserving elevated air gaps (bridges, wings, overhangs).
+        if settings.cave_culling && seen_opaque_surface && y_max <= cave_rel {
+            let contiguous_occluder = spans
+                .last()
+                .is_some_and(|prev| prev.occludes && i32::from(prev.y_min) <= y_max);
+            if contiguous_occluder {
+                if let Some(prev) = spans.last_mut() {
+                    prev.y_min = 0;
+                }
+            } else {
+                spans.push(RenderSpan {
+                    y_min: 0,
+                    y_max: y_max as i16,
+                    id,
+                    sky,
+                    block: blk,
+                    material: info.material,
+                    alpha: info.alpha,
+                    occludes: info.occludes,
+                });
+            }
+            break;
+        }
+
+        // Voxy vertical RLE compression:
+        // - Always merge identical `(id, sky, blk)` runs within `gap_merge`.
+        // - At coarse LODs (`gap_merge > 0`), merge strictly contiguous (`gap == 0`) natural terrain
+        //   materials (GRASS/LEAVES/SNOW/SAND), NEVER collapsing distinct `UNKNOWN` building blocks
+        //   or bridging air windows/arches between different materials.
         let at_limit = spans.len() >= max_layers;
         if let Some(prev) = spans.last_mut() {
             let gap = i32::from(prev.y_min) - y_max;
             let same_vis = prev.id == id && prev.sky == sky && prev.block == blk;
-            let mergeable_coarse = gap >= 0
-                && gap <= gap_merge
-                && !prev.is_transparent()
+            let same_natural_contiguous = gap == 0
+                && gap_merge > 0
+                && prev.material == info.material
+                && prev.material != material::UNKNOWN;
+            let mergeable = !prev.is_transparent()
                 && info.alpha == 255
-                && (same_vis || (gap_merge > 0 && prev.material == info.material));
-            if mergeable_coarse {
-                prev.y_min = y_min as i16;
-                if info.alpha == 255 && !info.liquid {
+                && prev.occludes == info.occludes
+                && ((same_vis && gap >= 0 && gap <= gap_merge) || same_natural_contiguous);
+            if mergeable {
+                prev.y_min = prev.y_min.min(y_min as i16);
+                if info.occludes && !info.liquid {
                     seen_opaque_surface = true;
                 }
                 continue;
             }
-            // If we hit our layer budget for this detail level, extend the lowest opaque span
-            // downward so distant silhouettes stay solid without floating undersides.
+            // When hitting the layer budget at coarse detail levels, DO NOT break early (which
+            // sliced distant mountains into floating 5-block crusts!). Instead extend the lowest
+            // solid span downward as we keep scanning to the real bottom of the column.
             if at_limit {
-                if !prev.is_transparent() && info.alpha == 255 {
-                    prev.y_min = y_min as i16;
+                if let Some(anchor) = spans.iter_mut().rev().find(|s| s.occludes) {
+                    anchor.y_min = anchor.y_min.min(y_min as i16);
+                } else if let Some(last) = spans.last_mut() {
+                    if !last.is_transparent() && info.alpha == 255 {
+                        last.y_min = last.y_min.min(y_min as i16);
+                    }
                 }
-                break;
+                if info.occludes && !info.liquid {
+                    seen_opaque_surface = true;
+                }
+                continue;
             }
         }
 
@@ -989,9 +1149,10 @@ pub fn build_render_column(
             block: blk,
             material: info.material,
             alpha: info.alpha,
+            occludes: info.occludes,
         });
 
-        if info.alpha == 255 && !info.liquid {
+        if info.occludes && !info.liquid {
             seen_opaque_surface = true;
         }
     }
@@ -1049,9 +1210,86 @@ pub struct Quad {
     pub transparent: bool,
 }
 
-/// Checks if any solid/opaque (or identical-transparent) span in `neighbor` covers `[y0, y1)`.
-/// Emits only the uncovered vertical sub-intervals `[seg0, seg1)` as side quads (exact skirt culling).
+/// Emits a vertical side slice `[seg_y0, seg_y1)`, lifting sky light above `nbr_top_y`
+/// to `open_sky` so exposed vertical walls (chunk borders, cliffs, statues) are never pitch black.
 #[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_side_slice(
+    quads: &mut Vec<Quad>,
+    dir: Dir,
+    plane: i32,
+    u0: i32,
+    u1: i32,
+    seg_y0: i32,
+    seg_y1: i32,
+    span: &RenderSpan,
+    min_world_y: i32,
+    nbr_top_y: i32,
+    open_sky: u8,
+) {
+    if seg_y1 <= seg_y0 {
+        return;
+    }
+    let lit_sky = span.sky.max(open_sky);
+    if seg_y1 <= nbr_top_y || lit_sky == span.sky {
+        quads.push(Quad {
+            dir,
+            plane,
+            u0,
+            v0: seg_y0 + min_world_y,
+            u1,
+            v1: seg_y1 + min_world_y,
+            id: span.id,
+            sky: span.sky,
+            block: span.block,
+            transparent: span.is_transparent(),
+        });
+    } else if seg_y0 >= nbr_top_y {
+        quads.push(Quad {
+            dir,
+            plane,
+            u0,
+            v0: seg_y0 + min_world_y,
+            u1,
+            v1: seg_y1 + min_world_y,
+            id: span.id,
+            sky: lit_sky,
+            block: span.block,
+            transparent: span.is_transparent(),
+        });
+    } else {
+        // Straddles `nbr_top_y`: upper open-air slice gets `lit_sky`, lower stays `span.sky`.
+        quads.push(Quad {
+            dir,
+            plane,
+            u0,
+            v0: nbr_top_y + min_world_y,
+            u1,
+            v1: seg_y1 + min_world_y,
+            id: span.id,
+            sky: lit_sky,
+            block: span.block,
+            transparent: span.is_transparent(),
+        });
+        quads.push(Quad {
+            dir,
+            plane,
+            u0,
+            v0: seg_y0 + min_world_y,
+            u1,
+            v1: nbr_top_y + min_world_y,
+            id: span.id,
+            sky: span.sky,
+            block: span.block,
+            transparent: span.is_transparent(),
+        });
+    }
+}
+
+/// Checks if any truly occluding (or identical-transparent) span in `neighbor` covers `[y0, y1)`.
+/// Non-occluding blocks (torches, fences, stairs, slabs, bars, signs, glass) NEVER cull walls behind them.
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn emit_exposed_side(
     quads: &mut Vec<Quad>,
     dir: Dir,
@@ -1059,6 +1297,7 @@ fn emit_exposed_side(
     u0: i32,
     u1: i32,
     span: &RenderSpan,
+    own_top_sky: u8,
     min_world_y: i32,
     neighbor: Option<&RenderColumn>,
 ) {
@@ -1068,28 +1307,33 @@ fn emit_exposed_side(
         return;
     }
     let Some(nbr) = neighbor else {
-        // Missing neighbor: skip outer skirt only if entirely empty? No, emit clean edge skirt.
-        quads.push(Quad {
+        push_side_slice(
+            quads,
             dir,
             plane,
             u0,
-            v0: y0 + min_world_y,
             u1,
-            v1: y1 + min_world_y,
-            id: span.id,
-            sky: span.sky,
-            block: span.block,
-            transparent: span.is_transparent(),
-        });
+            y0,
+            y1,
+            span,
+            min_world_y,
+            i32::MIN,
+            own_top_sky,
+        );
         return;
     };
 
-    // Neighbor spans are sorted top-down (descending y_max). Subtract every occluding interval.
+    let (nbr_top_y, open_sky) = match nbr.spans.first() {
+        Some(top) => (i32::from(top.y_max), top.sky.max(own_top_sky)),
+        None => (i32::MIN, own_top_sky),
+    };
+
+    // Neighbor spans are sorted top-down (descending y_max). Subtract only truly occluding intervals.
     for n in &nbr.spans {
         let occludes = if span.is_transparent() {
-            !n.is_transparent() || (n.material == span.material && n.alpha == span.alpha)
+            n.occludes || (n.is_transparent() && n.material == span.material && n.alpha == span.alpha)
         } else {
-            !n.is_transparent()
+            n.occludes
         };
         if !occludes {
             continue;
@@ -1102,22 +1346,21 @@ fn emit_exposed_side(
         if ny1 <= y0 {
             break;
         }
-        // Top exposed slice above `ny1`:
         if y1 > ny1 {
-            quads.push(Quad {
+            push_side_slice(
+                quads,
                 dir,
                 plane,
                 u0,
-                v0: ny1 + min_world_y,
                 u1,
-                v1: y1 + min_world_y,
-                id: span.id,
-                sky: span.sky,
-                block: span.block,
-                transparent: span.is_transparent(),
-            });
+                ny1,
+                y1,
+                span,
+                min_world_y,
+                nbr_top_y,
+                open_sky,
+            );
         }
-        // Remaining uncovered slice below `ny0`:
         y1 = ny0.min(y1);
         if y1 <= y0 {
             return;
@@ -1125,18 +1368,19 @@ fn emit_exposed_side(
     }
 
     if y1 > y0 {
-        quads.push(Quad {
+        push_side_slice(
+            quads,
             dir,
             plane,
             u0,
-            v0: y0 + min_world_y,
             u1,
-            v1: y1 + min_world_y,
-            id: span.id,
-            sky: span.sky,
-            block: span.block,
-            transparent: span.is_transparent(),
-        });
+            y0,
+            y1,
+            span,
+            min_world_y,
+            nbr_top_y,
+            open_sky,
+        );
     }
 }
 
@@ -1186,18 +1430,24 @@ pub fn build_quads(
             let n_south = adj_col(x, z + 1);
             let n_west = adj_col(x - 1, z);
             let n_east = adj_col(x + 1, z);
+            let own_top_sky = col.spans.first().map_or(0, |s| s.sky);
 
             for (i, span) in col.spans.iter().enumerate() {
                 let y0 = i32::from(span.y_min) + min_world_y;
                 let y1 = i32::from(span.y_max) + min_world_y;
                 let transparent = span.is_transparent();
 
-                // Top (+Y) face: visible unless directly touched from above by an opaque (or matching transparent) span.
+                // Top (+Y) face: visible unless directly covered by a truly occluding cube
+                // (or matching translucent fluid/glass). Non-occluding blocks (torches, carpets,
+                // slabs, stairs, fences, signs, snow layers) NEVER cull the floor underneath them!
                 let top_covered = if i > 0 {
                     let above = &col.spans[i - 1];
                     above.y_min == span.y_max
-                        && (!above.is_transparent()
-                            || (transparent && above.material == span.material))
+                        && (above.occludes
+                            || (transparent
+                                && above.is_transparent()
+                                && above.material == span.material
+                                && above.alpha == span.alpha))
                 } else {
                     false
                 };
@@ -1216,14 +1466,19 @@ pub fn build_quads(
                     });
                 }
 
-                // Bottom (-Y) face: only needed for overhangs / floating islands / Nether roofs,
-                // never for the bottom-most solid span grounded over void.
-                let over_void = i + 1 == col.spans.len();
-                if !over_void {
-                    let below = &col.spans[i + 1];
-                    let bottom_covered = below.y_max == span.y_min
-                        && (!below.is_transparent()
-                            || (transparent && below.material == span.material));
+                // Bottom (-Y) face: skip only if resting on bedrock bottom (`span.y_min == 0`) or
+                // directly covered from below by a truly occluding cube. Preserves overhangs, wings,
+                // bridges, and floating islands cleanly!
+                let at_world_bottom = span.y_min <= 0;
+                if !at_world_bottom {
+                    let bottom_covered = col.spans.get(i + 1).is_some_and(|below| {
+                        below.y_max == span.y_min
+                            && (below.occludes
+                                || (transparent
+                                    && below.is_transparent()
+                                    && below.material == span.material
+                                    && below.alpha == span.alpha))
+                    });
                     if !bottom_covered {
                         quads.push(Quad {
                             dir: Dir::Down,
@@ -1240,11 +1495,11 @@ pub fn build_quads(
                     }
                 }
 
-                // Side faces with exact vertical interval subtraction.
-                emit_exposed_side(&mut quads, Dir::North, z0, x0, x1, span, min_world_y, n_north);
-                emit_exposed_side(&mut quads, Dir::South, z1, x0, x1, span, min_world_y, n_south);
-                emit_exposed_side(&mut quads, Dir::West, x0, z0, z1, span, min_world_y, n_west);
-                emit_exposed_side(&mut quads, Dir::East, x1, z0, z1, span, min_world_y, n_east);
+                // Side faces with exact vertical interval subtraction & open-sky lighting floor.
+                emit_exposed_side(&mut quads, Dir::North, z0, x0, x1, span, own_top_sky, min_world_y, n_north);
+                emit_exposed_side(&mut quads, Dir::South, z1, x0, x1, span, own_top_sky, min_world_y, n_south);
+                emit_exposed_side(&mut quads, Dir::West, x0, z0, z1, span, own_top_sky, min_world_y, n_west);
+                emit_exposed_side(&mut quads, Dir::East, x1, z0, z1, span, own_top_sky, min_world_y, n_east);
             }
         }
     }
@@ -1308,7 +1563,7 @@ pub mod storage {
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
 
-    const MAGIC: &[u8; 4] = b"DHH1";
+    const MAGIC: &[u8; 4] = b"DHH2";
 
     #[inline]
     pub fn path(dir: &Path, section: i64) -> PathBuf {
@@ -1316,25 +1571,46 @@ pub mod storage {
             .join(format!("{}_{}.dhs", pos::x(section), pos::z(section)))
     }
 
-    /// Scans `<dir>/<detail>/*.dhs` once in O(N) so the preloader avoids thousands of `stat()` calls.
-    pub fn index_existing_detail(dir: &Path, detail_level: u8) -> FxHashSet<i64> {
-        let mut set = FxHashSet::default();
+    /// Scans `<dir>/<detail>/*.dhs` once and verifies each file's 12-byte header
+    /// (`MAGIC` + `fingerprint`), returning `(valid_sections, stale_count)`.
+    /// Old `DHH1` or mismatched-fingerprint files are NOT marked valid so the preloader
+    /// automatically rebuilds and atomically overwrites them!
+    pub fn index_existing_detail(
+        dir: &Path,
+        detail_level: u8,
+        fingerprint: u64,
+    ) -> (FxHashSet<i64>, usize) {
+        let mut valid = FxHashSet::default();
+        let mut stale = 0usize;
         let sub = dir.join(detail_level.to_string());
         let Ok(entries) = std::fs::read_dir(sub) else {
-            return set;
+            return (valid, 0);
         };
+        let expected_fp = fingerprint.to_le_bytes();
+        let mut header = [0u8; 12];
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".dhs")) else {
                 continue;
             };
-            if let Some((xs, zs)) = stem.split_once('_')
-                && let (Ok(x), Ok(z)) = (xs.parse::<i32>(), zs.parse::<i32>())
-            {
-                set.insert(pos::encode(detail_level, x, z));
+            let Some((xs, zs)) = stem.split_once('_') else {
+                continue;
+            };
+            let (Ok(x), Ok(z)) = (xs.parse::<i32>(), zs.parse::<i32>()) else {
+                continue;
+            };
+            let ok = std::fs::File::open(entry.path())
+                .and_then(|mut f| f.read_exact(&mut header))
+                .is_ok()
+                && &header[..4] == MAGIC
+                && header[4..12] == expected_fp;
+            if ok {
+                valid.insert(pos::encode(detail_level, x, z));
+            } else {
+                stale += 1;
             }
         }
-        set
+        (valid, stale)
     }
 
     pub fn encode(source: &FullDataSource, fingerprint: u64) -> Vec<u8> {
@@ -1495,11 +1771,13 @@ pub mod engine {
         pub generated: usize,
         pub chunks: usize,
         pub quads: usize,
+        pub dark_top_pct: u8,
     }
 
     #[derive(PartialEq, Eq)]
     enum Job {
         Chunk(u64),
+        SectionBatch(u64),
         Section(i64),
         Mesh(i64),
         Propagate(i64),
@@ -1537,6 +1815,8 @@ pub mod engine {
         propagate: FxHashMap<i64, u8>,
         chunks: FxHashMap<u64, Box<dyn ChunkView>>,
         next_chunk: u64,
+        batches: FxHashMap<u64, (FullDataSource, usize)>,
+        next_batch: u64,
     }
 
     impl Queue {
@@ -1754,6 +2034,22 @@ pub mod engine {
             self.shared.ready.notify_one();
         }
 
+        /// Ingests an entire pre-assembled D6 section (up to 16 chunks) in a single pass,
+        /// avoiding 16× redundant cloning, propagation, and meshing during Anvil preloading.
+        pub fn add_section_batch(&mut self, source: FullDataSource, chunk_count: usize) {
+            if source.is_empty {
+                return;
+            }
+            let sec = source.pos;
+            let dist_prio = section_priority(sec, self.player) - 800_000;
+            let mut q = self.shared.queue.lock().unwrap();
+            let id = q.next_batch;
+            q.next_batch = q.next_batch.wrapping_add(1);
+            q.batches.insert(id, (source, chunk_count));
+            q.push(dist_prio, Job::SectionBatch(id));
+            self.shared.ready.notify_one();
+        }
+
         pub fn update(
             &mut self,
             player: [f64; 2],
@@ -1907,7 +2203,33 @@ pub mod engine {
         pub fn stats(&self) -> Stats {
             let queued = self.shared.queue.lock().unwrap().len()
                 + self.shared.active.load(Ordering::Relaxed);
-            let loaded = self.shared.store.lock().unwrap().sections.len();
+            let (loaded, dark_top_pct) = {
+                let store = self.shared.store.lock().unwrap();
+                let mut dark = 0usize;
+                let mut total = 0usize;
+                // Sample up to 12 shown sections (64 evenly spaced columns each) for lightweight
+                // dark-surface diagnostics.
+                for &sec in self.shown.iter().take(12) {
+                    if let Some(src) = store.peek(sec) {
+                        for col in src.columns.iter().step_by(64) {
+                            if let Some(&top) = col.first() {
+                                total += 1;
+                                if full_point::sky_light(top) == 0
+                                    && full_point::block_light(top) == 0
+                                {
+                                    dark += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let pct = if total > 0 {
+                    ((dark * 100) / total).min(100) as u8
+                } else {
+                    0
+                };
+                (store.sections.len(), pct)
+            };
             let quads_map = self.shared.quads.lock().unwrap();
             let quads = self
                 .shown
@@ -1922,6 +2244,7 @@ pub mod engine {
                 generated: self.shared.generated.load(Ordering::Relaxed),
                 chunks: self.shared.chunks.load(Ordering::Relaxed),
                 quads,
+                dark_top_pct,
             }
         }
 
@@ -2039,6 +2362,12 @@ pub mod engine {
                         process_chunk(&shared, chunk.as_ref());
                     }
                 }
+                Job::SectionBatch(id) => {
+                    let batch = shared.queue.lock().unwrap().batches.remove(&id);
+                    if let Some((src, count)) = batch {
+                        process_section_batch(&shared, &src, count);
+                    }
+                }
                 Job::Section(sec) => {
                     process_section(&shared, sec, &mut sampler);
                     shared.queue.lock().unwrap().sections.remove(&sec);
@@ -2064,6 +2393,39 @@ pub mod engine {
                 }
             }
             shared.active.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn process_section_batch<H: Host>(
+        shared: &Shared<H>,
+        incoming: &FullDataSource,
+        chunk_count: usize,
+    ) {
+        let blocks = shared.host.blocks();
+        let sec = incoming.pos;
+        if incoming.is_empty {
+            return;
+        }
+        let mut current = load_or_empty(shared, sec);
+        let changed = Arc::make_mut(&mut current).update_from(incoming, blocks);
+        shared.chunks.fetch_add(chunk_count, Ordering::Relaxed);
+        if !changed {
+            return;
+        }
+        shared.store.lock().unwrap().insert(sec, current, true);
+        queue_parent_propagate(shared, sec);
+        if shared.wanted.lock().unwrap().contains(&sec) {
+            mesh_section(shared, sec);
+            for (dx, dz) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+                let adj = pos::adjacent(sec, dx, dz);
+                if shared.wanted.lock().unwrap().contains(&adj) {
+                    let mut q = shared.queue.lock().unwrap();
+                    if !q.sections.contains(&adj) && q.meshes.insert(adj) {
+                        q.push(-10_000, Job::Mesh(adj));
+                        shared.ready.notify_one();
+                    }
+                }
+            }
         }
     }
 

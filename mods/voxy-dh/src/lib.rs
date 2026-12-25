@@ -19,7 +19,7 @@ use std::sync::{
 };
 
 pub const MOD_ID: &str = "voxy_dh";
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 /// Supported LOD render distances in chunks.
 pub const DISTANCES: [i32; 6] = [64, 128, 256, 384, 512, 1024];
@@ -83,6 +83,13 @@ pub struct TelemetrySnapshot {
     pub raw_tiles: usize,
     pub anvil_queued: usize,
     pub anvil_done: usize,
+    pub anvil_sections_total: usize,
+    pub anvil_sections_done: usize,
+    pub anvil_skipped_proto: usize,
+    pub anvil_relighted: usize,
+    pub valid_dhs_reused: usize,
+    pub stale_dhs_replaced: usize,
+    pub dark_columns_pct: u8,
     pub anvil_running: bool,
     pub near_radius: i32,
     pub generator_available: bool,
@@ -382,12 +389,27 @@ impl Hooks for VoxyDhMod {
                     )
                 } else {
                     let preload = if t.anvil_running {
-                        format!(" | preload {}/{}", t.anvil_done, t.anvil_queued)
+                        format!(
+                            " | preload {}/{} D6 ({} chk, {} relit, {} proto)",
+                            t.anvil_sections_done,
+                            t.anvil_sections_total,
+                            t.anvil_done,
+                            t.anvil_relighted,
+                            t.anvil_skipped_proto,
+                        )
+                    } else if t.anvil_done > 0 || t.stale_dhs_replaced > 0 {
+                        format!(
+                            " | cache {} ok / {} rebuilt ({} chk, {} relit)",
+                            t.valid_dhs_reused,
+                            t.stale_dhs_replaced,
+                            t.anvil_done,
+                            t.anvil_relighted,
+                        )
                     } else {
                         String::new()
                     };
                     format!(
-                        "[Voxy DH {VERSION}] {}/{} sec ({} quads, ~{:.1} MiB VRAM: {} narrow/{} wide/{} raw) | {} queued | {} in RAM | {} chunks | near {}c (margin {}) | gen {} | {}{}",
+                        "[Voxy DH {VERSION}] {}/{} sec ({} quads, ~{:.1} MiB VRAM: {} 12B/{} 24B/{} raw) | {} q | {} RAM | dark {}% | near {}c (m={}) | gen {} | {}{}",
                         t.shown_sections,
                         t.wanted_sections,
                         t.quads,
@@ -397,7 +419,7 @@ impl Hooks for VoxyDhMod {
                         t.raw_tiles,
                         t.queued_jobs,
                         t.loaded_sections,
-                        t.chunks_ingested,
+                        t.dark_columns_pct,
                         t.near_radius,
                         cfg.overdraw_margin,
                         if t.generator_available { "on" } else { "cache" },
@@ -542,18 +564,18 @@ impl Hooks for VoxyDhMod {
             t.vram_est_kib as f64 / 1024.0,
         ));
         lines.push(format!(
-            "q:{} ram:{} chk:{} | 12B:{} 24B:{} raw:{}",
+            "q:{} ram:{} dark:{}% | 12B:{} 24B:{} raw:{}",
             t.queued_jobs,
             t.loaded_sections,
-            t.chunks_ingested,
+            t.dark_columns_pct,
             t.packed_narrow_tiles,
             t.packed_wide_tiles,
             t.raw_tiles,
         ));
         if t.anvil_running {
             lines.push(format!(
-                "Anvil preload: {}/{} chunks",
-                t.anvil_done, t.anvil_queued
+                "Anvil: {}/{} D6 ({} chk, {} relit)",
+                t.anvil_sections_done, t.anvil_sections_total, t.anvil_done, t.anvil_relighted
             ));
         }
 

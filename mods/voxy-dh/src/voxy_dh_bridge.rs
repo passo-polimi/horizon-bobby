@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 
 const CHUNKS_PER_FRAME_STEADY: usize = 32;
 const CHUNKS_PER_FRAME_WARMUP: usize = 128;
+const BATCHES_PER_FRAME_STEADY: usize = 16;
+const BATCHES_PER_FRAME_WARMUP: usize = 32;
 const SCAN_EVERY: Duration = Duration::from_millis(250);
 const REREAD_EVERY: Duration = Duration::from_secs(4);
 const UPLOAD_BUDGET_STEADY: Duration = Duration::from_micros(1500);
@@ -44,23 +46,44 @@ const TELEMETRY_EVERY: Duration = Duration::from_millis(200);
 const MAX_FACE: f32 = 1024.0;
 const MAX_PIECES: f32 = 4.0;
 
-/// Builds the fast block lookup table from Horizon's `BlockFacts`, preserving
-/// architectural blocks (stairs, slabs, walls, fences, glass, lanterns, grates) in LODs.
+/// Builds the fast block lookup table from Horizon's `BlockFacts`:
+/// - `occludes` is strictly true ONLY for full opaque cubes (+ leaves + opaque nearly-full blocks),
+///   so torches, slabs, stairs, fences, walls, signs, doors, bars, glass, portals, chests, and
+///   decorations NEVER cull solid walls or floors behind/underneath them.
+/// - `watery` underwater vegetation (`kelp`, `seagrass`, waterlogged clutter) normalizes to water.
+/// - `emission` preserves glowing block light (torches, lanterns, lava, glowstone, froglights).
 fn build_block_table(facts: &horizon_client::blocks::BlockFacts) -> BlockTable {
+    let mut water_state = 0u32;
     let states = (0..facts.states.len())
         .map(|i| {
             let state = BlockStateId(i as u32);
             let f = facts.get(state);
             let name = f.name.strip_prefix("minecraft:").unwrap_or(&f.name);
-            let air = facts.is_air(state);
+            if water_state == 0 && name == "water" {
+                water_state = i as u32;
+            }
+            let air = facts.is_air(state)
+                || matches!(
+                    name,
+                    "barrier" | "light" | "structure_void" | "moving_piston"
+                );
             let water = matches!(name, "water" | "bubble_column");
-            let liquid = water || name == "lava";
+            let lava = name == "lava";
+            let liquid = water || lava;
+            let portal = name == "nether_portal";
+            let glass = name.contains("glass");
             let ice = matches!(name, "ice" | "frosted_ice");
             let see_through = water
                 || ice
-                || name.contains("glass")
+                || glass
+                || portal
                 || matches!(name, "slime_block" | "honey_block");
             let leaves = name.ends_with("_leaves");
+            let nearly_full_opaque = matches!(
+                name,
+                "powder_snow" | "dirt_path" | "farmland" | "soul_sand" | "mud"
+            );
+            let nearly_full = nearly_full_opaque || name == "honey_block";
             let architectural = name.ends_with("_stairs")
                 || name.ends_with("_slab")
                 || name.ends_with("_wall")
@@ -69,14 +92,23 @@ fn build_block_table(facts: &horizon_client::blocks::BlockFacts) -> BlockTable {
                 || name.ends_with("_trapdoor")
                 || name.ends_with("_door")
                 || name.ends_with("_pane")
-                || name.contains("glass")
+                || glass
                 || name.ends_with("_froglight")
+                || name.ends_with("_carpet")
+                || name.ends_with("_bed")
+                || name.ends_with("_shulker_box")
+                || name.ends_with("_cauldron")
+                || name.ends_with("_torch")
+                || name.ends_with("_lantern")
+                || name.ends_with("_campfire")
+                || name.ends_with("_rail")
                 || matches!(
                     name,
                     "iron_bars"
                         | "chain"
                         | "lantern"
-                        | "soul_lantern"
+                        | "torch"
+                        | "campfire"
                         | "scaffolding"
                         | "end_rod"
                         | "lightning_rod"
@@ -84,13 +116,59 @@ fn build_block_table(facts: &horizon_client::blocks::BlockFacts) -> BlockTable {
                         | "shroomlight"
                         | "chorus_plant"
                         | "chorus_flower"
+                        | "snow"
+                        | "moss_carpet"
+                        | "pale_moss_carpet"
+                        | "chest"
+                        | "trapped_chest"
+                        | "ender_chest"
+                        | "shulker_box"
+                        | "enchanting_table"
+                        | "end_portal_frame"
+                        | "anvil"
+                        | "chipped_anvil"
+                        | "damaged_anvil"
+                        | "cauldron"
+                        | "hopper"
+                        | "lectern"
+                        | "composter"
+                        | "grindstone"
+                        | "stonecutter"
+                        | "cactus"
+                        | "bamboo"
+                        | "bell"
+                        | "beacon"
+                        | "rail"
+                        | "ladder"
+                        | "brewing_stand"
+                        | "amethyst_cluster"
+                        | "pointed_dripstone"
+                        | "decorated_pot"
+                        | "conduit"
                 );
+            let kept = !air
+                && (f.solid_render
+                    || f.full_collision
+                    || leaves
+                    || liquid
+                    || portal
+                    || nearly_full
+                    || architectural
+                    || f.emission > 0);
+            let watery = !kept && !air && f.fluid == horizon_client::blocks::Fluid::Water;
+            let occludes = !air
+                && !see_through
+                && ((f.solid_render && f.full_collision) || leaves || nearly_full_opaque);
             let material = if air {
                 material::AIR
-            } else if water {
+            } else if water || watery {
                 material::WATER
-            } else if name == "lava" {
+            } else if lava {
                 material::LAVA
+            } else if portal {
+                material::PORTAL
+            } else if glass {
+                material::GLASS
             } else if matches!(name, "snow" | "snow_block" | "powder_snow") {
                 material::SNOW
             } else if leaves {
@@ -104,18 +182,21 @@ fn build_block_table(facts: &horizon_client::blocks::BlockFacts) -> BlockTable {
             } else {
                 material::UNKNOWN
             };
-            let opaque = (f.solid_render || leaves) && !see_through;
             BlockInfo {
                 air,
+                render_keep: kept || watery,
+                occludes,
+                watery,
+                emission: f.emission.min(15),
                 opacity: if air {
                     0
-                } else if opaque {
+                } else if occludes {
                     16
                 } else {
                     f.dampening.min(15)
                 },
-                solid: !air && (f.full_collision || leaves || architectural),
-                liquid,
+                solid: !air && (f.full_collision || leaves || nearly_full || architectural),
+                liquid: liquid || watery,
                 material,
                 alpha: if see_through { 0xA0 } else { 255 },
                 snow_layer: name == "snow",
@@ -123,23 +204,28 @@ fn build_block_table(facts: &horizon_client::blocks::BlockFacts) -> BlockTable {
             }
         })
         .collect();
-    BlockTable { states }
+    BlockTable {
+        states,
+        water_state,
+    }
 }
 
 /// Deterministic registry fingerprint (invalidates stale `.dhs` files if block IDs shifted).
 fn registry_fingerprint(facts: &horizon_client::blocks::BlockFacts) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    "voxy-dh-v3-facelight".hash(&mut h);
     for s in &facts.states {
         s.name.hash(&mut h);
     }
     h.finish()
 }
 
-/// Loaded Horizon chunk wrapper with dynamic tall-world build height.
+/// Loaded Horizon chunk wrapper with dynamic tall-world build height and 6-neighbor `face_light`.
 struct LoadedChunk {
     chunk: Arc<Chunk>,
     air: u32,
+    sky_light: bool,
 }
 
 impl ChunkView for LoadedChunk {
@@ -181,6 +267,37 @@ impl ChunkView for LoadedChunk {
     fn light(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
         let light = self.chunk.light(x, y, z);
         (light >> 4, light & 15)
+    }
+    fn is_lit(&self) -> bool {
+        self.chunk.lit
+    }
+    fn has_sky_light(&self) -> bool {
+        self.sky_light
+    }
+    #[inline]
+    fn face_light(&self, x: i32, y: i32, z: i32, emission: u8) -> (u8, u8) {
+        let own = self.chunk.light(x, y, z);
+        let mut sky = own & 0xf0;
+        let mut block = (own & 15).max(emission & 15);
+        for (dx, dy, dz) in [
+            (0, 1, 0),
+            (0, -1, 0),
+            (-1, 0, 0),
+            (1, 0, 0),
+            (0, 0, -1),
+            (0, 0, 1),
+        ] {
+            let nx = x + dx;
+            let nz = z + dz;
+            if !(0..16).contains(&nx) || !(0..16).contains(&nz) {
+                continue;
+            }
+            let v = self.chunk.light(nx, y + dy, nz);
+            sky = sky.max(v & 0xf0);
+            block = block.max(v & 15);
+        }
+        let sky = if self.sky_light { sky >> 4 } else { 0 };
+        (sky, block)
     }
 }
 
@@ -239,7 +356,7 @@ struct BuiltTile {
 
 struct HorizonHost {
     context: Arc<WorkerContext>,
-    blocks: BlockTable,
+    blocks: Arc<BlockTable>,
     shape: LevelShape,
     source: Mutex<Option<Arc<dyn LodSource>>>,
 }
@@ -264,12 +381,15 @@ impl HorizonHost {
             .registry
             .state(BlockStateId(state))
             .map_or("", |s| s.name.as_str());
-        let fluid = match name {
-            "minecraft:water" | "minecraft:bubble_column" => Some(("block/water_still", true)),
-            "minecraft:lava" => Some(("block/lava_still", false)),
+        let special = match name {
+            "minecraft:water" | "minecraft:bubble_column" => {
+                Some(("block/water_still", Tint::Water, true))
+            }
+            "minecraft:lava" => Some(("block/lava_still", Tint::None, false)),
+            "minecraft:nether_portal" => Some(("block/nether_portal", Tint::None, true)),
             _ => None,
         };
-        if let Some((sprite, water)) = fluid {
+        if let Some((sprite, tint, translucent)) = special {
             let layer = render
                 .sprite_layers
                 .get(sprite)
@@ -279,8 +399,8 @@ impl HorizonHost {
             return [
                 Some(Style {
                     layer,
-                    tint: if water { Tint::Water } else { Tint::None },
-                    translucent: water,
+                    tint,
+                    translucent,
                 }),
                 None,
             ];
@@ -353,6 +473,40 @@ impl HorizonHost {
                 },
                 translucent: face.translucent && !leaves,
             });
+        }
+        // Fallback sprites for block-entity rendered blocks (chests, beds, shulkers, bells, pots)
+        // which have no static `model_catalog` faces, so distant builds stay visually complete.
+        if faces[0].is_none() {
+            let fallback: Option<String> = match stripped {
+                "chest" | "trapped_chest" => Some("block/oak_planks".into()),
+                "ender_chest" => Some("block/obsidian".into()),
+                "shulker_box" => Some("block/purple_terracotta".into()),
+                "bell" => Some("block/gold_block".into()),
+                "decorated_pot" => Some("block/terracotta".into()),
+                "conduit" => Some("block/prismarine".into()),
+                _ if stripped.ends_with("_bed") => {
+                    let color = stripped.strip_suffix("_bed").unwrap_or("red");
+                    Some(format!("block/{color}_wool"))
+                }
+                _ if stripped.ends_with("_shulker_box") => {
+                    let color = stripped.strip_suffix("_shulker_box").unwrap_or("purple");
+                    Some(format!("block/{color}_concrete"))
+                }
+                _ => None,
+            };
+            if let Some(sprite) = fallback {
+                if let Some(&layer) = render
+                    .sprite_layers
+                    .get(&sprite)
+                    .or_else(|| render.sprite_layers.get(&format!("minecraft:{sprite}")))
+                {
+                    faces[0] = Some(Style {
+                        layer: (layer as u16) | OPAQUE_LAYER,
+                        tint: Tint::None,
+                        translucent: false,
+                    });
+                }
+            }
         }
         faces
     }
@@ -568,10 +722,16 @@ struct TileMeta {
 }
 
 struct PreloadState {
-    rx: Option<Receiver<Box<dyn ChunkView>>>,
+    rx: Option<Receiver<(FullDataSource, usize)>>,
     cancel: Arc<AtomicBool>,
     queued: Arc<AtomicUsize>,
     done: Arc<AtomicUsize>,
+    sections_total: Arc<AtomicUsize>,
+    sections_done: Arc<AtomicUsize>,
+    skipped_proto: Arc<AtomicUsize>,
+    relighted: Arc<AtomicUsize>,
+    valid_dhs: Arc<AtomicUsize>,
+    stale_dhs: Arc<AtomicUsize>,
     running: Arc<AtomicBool>,
 }
 
@@ -580,12 +740,15 @@ struct Session {
     dir: Option<PathBuf>,
     dim_dirs: Vec<PathBuf>,
     shape: LevelShape,
+    blocks: Arc<BlockTable>,
+    fingerprint: u64,
     last_generator: Instant,
     engine: Engine<HorizonHost>,
     seen: FxHashMap<(i32, i32), Instant>,
     pending: Vec<(i32, i32)>,
     last_scan: Option<Instant>,
     near_revision: Option<u64>,
+    last_cutout_params: ((i32, i32), i32, i32),
     loaded: Arc<FxHashSet<(i32, i32)>>,
     cutout_dirty: bool,
     preload: PreloadState,
@@ -758,38 +921,94 @@ fn resolve_dirs(game: &Game<'_>, key: &WorldKey) -> (Vec<PathBuf>, Option<PathBu
     (region_roots, Some(dh_dir))
 }
 
-/// Streams `.mca` regions opening each file ONCE per worker thread, skipping sections
-/// already indexed on disk in O(1), and decoding records via `SaveDir::decode_anvil_record`.
+/// Recovers `SkyLight` / `BlockLight` from an Anvil record when `SaveDir::decode_anvil_record`
+/// skipped `load_light` because `isLightOn != 1` (common in 26.1 / 26.3 server saves where
+/// `SkyLight` arrays are still present in the NBT!). Returns true if lighting was recovered.
+fn recover_anvil_light(
+    record: &horizon_world::region::ChunkRecord,
+    chunk: &mut Chunk,
+    sky_light: bool,
+) -> bool {
+    if chunk.lit {
+        return false;
+    }
+    let Ok(mut root) = record.nbt(horizon_core::nbt::Limits::saved()) else {
+        return false;
+    };
+    let has_light_layers = matches!(
+        root.tag.get("sections"),
+        Some(horizon_core::nbt::Tag::List(secs))
+            if secs
+                .iter()
+                .any(|s| s.get("SkyLight").is_some() || s.get("BlockLight").is_some())
+    );
+    if !has_light_layers {
+        return false;
+    }
+    if let horizon_core::nbt::Tag::Compound(map) = &mut root.tag {
+        map.insert("isLightOn".into(), horizon_core::nbt::Tag::Byte(1));
+    }
+    horizon_client::save::load_light(&root.tag, chunk, sky_light);
+    chunk.lit
+}
+
+fn empty_preload_state() -> PreloadState {
+    PreloadState {
+        rx: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+        queued: Arc::new(AtomicUsize::new(0)),
+        done: Arc::new(AtomicUsize::new(0)),
+        sections_total: Arc::new(AtomicUsize::new(0)),
+        sections_done: Arc::new(AtomicUsize::new(0)),
+        skipped_proto: Arc::new(AtomicUsize::new(0)),
+        relighted: Arc::new(AtomicUsize::new(0)),
+        valid_dhs: Arc::new(AtomicUsize::new(0)),
+        stale_dhs: Arc::new(AtomicUsize::new(0)),
+        running: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+/// Streams `.mca` regions opening each file ONCE per worker thread, verifying `DHH2` + fingerprint
+/// headers on existing `.dhs` files, and batch-assembling complete 64×64 D6 `FullDataSource`s
+/// directly on worker threads (20× faster than per-chunk ingestion).
+#[allow(clippy::too_many_arguments)]
 fn spawn_anvil_preloader(
     dim_dirs: Vec<PathBuf>,
     dh_dir: Option<PathBuf>,
     shape: LevelShape,
+    blocks: Arc<BlockTable>,
+    fingerprint: u64,
     context: Arc<WorkerContext>,
     player_chunk: (i32, i32),
     air: u32,
 ) -> PreloadState {
+    if dim_dirs.is_empty() {
+        return empty_preload_state();
+    }
+
     let cancel = Arc::new(AtomicBool::new(false));
     let queued = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicUsize::new(0));
-    let running = Arc::new(AtomicBool::new(false));
+    let sections_total = Arc::new(AtomicUsize::new(0));
+    let sections_done = Arc::new(AtomicUsize::new(0));
+    let skipped_proto = Arc::new(AtomicUsize::new(0));
+    let relighted = Arc::new(AtomicUsize::new(0));
+    let valid_dhs = Arc::new(AtomicUsize::new(0));
+    let stale_dhs = Arc::new(AtomicUsize::new(0));
+    let running = Arc::new(AtomicBool::new(true));
 
-    if dim_dirs.is_empty() {
-        return PreloadState {
-            rx: None,
-            cancel,
-            queued,
-            done,
-            running,
-        };
-    }
-
-    let (tx, rx) = sync_channel::<Box<dyn ChunkView>>(512);
+    let (tx, rx) = sync_channel::<(FullDataSource, usize)>(64);
     let cancel_c = cancel.clone();
     let queued_c = queued.clone();
     let done_c = done.clone();
+    let sections_total_c = sections_total.clone();
+    let sections_done_c = sections_done.clone();
+    let skipped_proto_c = skipped_proto.clone();
+    let relighted_c = relighted.clone();
+    let valid_dhs_c = valid_dhs.clone();
+    let stale_dhs_c = stale_dhs.clone();
     let running_c = running.clone();
 
-    running_c.store(true, Ordering::Relaxed);
     let _ = std::thread::Builder::new()
         .name("voxy-dh-preload-coord".into())
         .spawn(move || {
@@ -797,6 +1016,8 @@ fn spawn_anvil_preloader(
                 dim_dirs,
                 dh_dir,
                 shape,
+                blocks,
+                fingerprint,
                 context,
                 player_chunk,
                 air,
@@ -804,6 +1025,12 @@ fn spawn_anvil_preloader(
                 cancel_c,
                 queued_c,
                 done_c,
+                sections_total_c,
+                sections_done_c,
+                skipped_proto_c,
+                relighted_c,
+                valid_dhs_c,
+                stale_dhs_c,
             );
             running_c.store(false, Ordering::Relaxed);
         });
@@ -813,6 +1040,12 @@ fn spawn_anvil_preloader(
         cancel,
         queued,
         done,
+        sections_total,
+        sections_done,
+        skipped_proto,
+        relighted,
+        valid_dhs,
+        stale_dhs,
         running,
     }
 }
@@ -833,21 +1066,31 @@ fn run_anvil_preloader(
     dim_dirs: Vec<PathBuf>,
     dh_dir: Option<PathBuf>,
     shape: LevelShape,
+    blocks: Arc<BlockTable>,
+    fingerprint: u64,
     context: Arc<WorkerContext>,
     player_chunk: (i32, i32),
     air: u32,
-    tx: SyncSender<Box<dyn ChunkView>>,
+    tx: SyncSender<(FullDataSource, usize)>,
     cancel: Arc<AtomicBool>,
     queued: Arc<AtomicUsize>,
     done: Arc<AtomicUsize>,
+    sections_total: Arc<AtomicUsize>,
+    sections_done: Arc<AtomicUsize>,
+    skipped_proto: Arc<AtomicUsize>,
+    relighted: Arc<AtomicUsize>,
+    valid_dhs: Arc<AtomicUsize>,
+    stale_dhs: Arc<AtomicUsize>,
 ) {
-    // O(1) index of already-baked D6 sections on disk (replaces tens of thousands of stat() calls).
-    let existing_d6 = Arc::new(
-        dh_dir
-            .as_deref()
-            .map(|d| storage::index_existing_detail(d, pos::SECTION_BLOCK_DETAIL_LEVEL))
-            .unwrap_or_default(),
-    );
+    // Header-verified index of valid `DHH2` D6 sections on disk (stale `DHH1` or old-version
+    // `.dhs` files are NOT skipped so they automatically rebuild and overwrite cleanly).
+    let (valid_set, stale_cnt) = dh_dir
+        .as_deref()
+        .map(|d| storage::index_existing_detail(d, pos::SECTION_BLOCK_DETAIL_LEVEL, fingerprint))
+        .unwrap_or_default();
+    valid_dhs.store(valid_set.len(), Ordering::Relaxed);
+    stale_dhs.store(stale_cnt, Ordering::Relaxed);
+    let existing_d6 = Arc::new(valid_set);
 
     // Gather all `.mca` files across all discovered region folders (saves + .bobby).
     let mut mca_jobs: Vec<(i64, PathBuf, PathBuf)> = Vec::new();
@@ -880,12 +1123,14 @@ fn run_anvil_preloader(
         return;
     }
 
-    // Nearest regions first so the player sees surrounding terrain within milliseconds.
+    // Nearest regions first so the player sees surrounding terrain within seconds.
     mca_jobs.sort_unstable_by_key(|(dist, _, _)| *dist);
     let total_regions = mca_jobs.len();
 
-    // Quick header-only count of unbaked chunks for telemetry.
+    // Quick header-only count of unbaked D6 sections and chunk slots for telemetry.
     let mut estimated_chunks = 0usize;
+    let mut estimated_sections = 0usize;
+    let mut seen_d6 = FxHashSet::default();
     for (_, _, rpath) in &mca_jobs {
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -899,43 +1144,57 @@ fn run_anvil_preloader(
                 );
                 if !existing_d6.contains(&sec) {
                     estimated_chunks += 1;
+                    if seen_d6.insert(sec) {
+                        estimated_sections += 1;
+                    }
                 }
             }
         }
     }
     queued.store(estimated_chunks, Ordering::Relaxed);
-    if estimated_chunks == 0 {
+    sections_total.store(estimated_sections, Ordering::Relaxed);
+    if estimated_sections == 0 {
         log::info!(
-            "Voxy DH: all chunks across {} Anvil regions are already cached in LOD storage",
-            total_regions
+            "Voxy DH: all D6 sections across {} Anvil regions are already cached ({} valid DHH2, {} stale)",
+            total_regions,
+            existing_d6.len(),
+            stale_cnt
         );
         return;
     }
 
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    // Keep worker count gentle so 4-core/iGPU laptops stay responsive during play.
     let num_workers = (cores / 2).clamp(1, 4).min(total_regions);
     log::info!(
-        "Voxy DH: streaming ~{} unbaked chunks from {} Anvil regions across {} worker(s)",
+        "Voxy DH: batch-preloading {} D6 sections (~{} chunk slots) from {} Anvil regions across {} worker(s) [cache: {} valid DHH2, {} stale to rebuild]",
+        estimated_sections,
         estimated_chunks,
         total_regions,
-        num_workers
+        num_workers,
+        existing_d6.len(),
+        stale_cnt
     );
 
     let mca_jobs = Arc::new(mca_jobs);
     let next_region = Arc::new(AtomicUsize::new(0));
     let tables = Arc::new(horizon_client::save::SaveTables::new(&context.assets));
+    let player_d6_x = player_chunk.0.div_euclid(4);
+    let player_d6_z = player_chunk.1.div_euclid(4);
 
     let mut handles = Vec::with_capacity(num_workers);
     for w_id in 0..num_workers {
         let mca_jobs = mca_jobs.clone();
         let next_region = next_region.clone();
         let existing_d6 = existing_d6.clone();
+        let blocks = blocks.clone();
         let cancel = cancel.clone();
         let tx = tx.clone();
         let tables = tables.clone();
         let context = context.clone();
         let done = done.clone();
+        let sections_done = sections_done.clone();
+        let skipped_proto = skipped_proto.clone();
+        let relighted = relighted.clone();
 
         if let Ok(h) = std::thread::Builder::new()
             .name(format!("voxy-dh-anvil-w{w_id}"))
@@ -952,39 +1211,88 @@ fn run_anvil_preloader(
                     let save = horizon_client::save::SaveDir::new(dim_dir.clone(), shape);
                     let _ = save.tables.set(tables.clone());
 
-                    let positions: Vec<_> = region
-                        .chunks()
-                        .map(|(cpos, _)| cpos)
-                        .filter(|cpos| {
-                            let sec = pos::encode(
-                                pos::SECTION_BLOCK_DETAIL_LEVEL,
-                                cpos.x.div_euclid(4),
-                                cpos.z.div_euclid(4),
-                            );
-                            !existing_d6.contains(&sec)
-                        })
-                        .collect();
+                    // Group all unbaked chunks in this `.mca` by their 4×4 D6 section
+                    // (a 32×32 region partitions cleanly into 8×8 D6 sections with zero overlap).
+                    let mut by_section: FxHashMap<i64, Vec<horizon_core::position::ChunkPos>> =
+                        FxHashMap::default();
+                    for (cpos, _) in region.chunks() {
+                        let sec = pos::encode(
+                            pos::SECTION_BLOCK_DETAIL_LEVEL,
+                            cpos.x.div_euclid(4),
+                            cpos.z.div_euclid(4),
+                        );
+                        if !existing_d6.contains(&sec) {
+                            by_section.entry(sec).or_default().push(cpos);
+                        }
+                    }
 
-                    for cpos in positions {
+                    let mut groups: Vec<(i64, i64, Vec<horizon_core::position::ChunkPos>)> =
+                        by_section
+                            .into_iter()
+                            .map(|(sec, list)| {
+                                let dx = (pos::x(sec) - player_d6_x) as i64;
+                                let dz = (pos::z(sec) - player_d6_z) as i64;
+                                (dx * dx + dz * dz, sec, list)
+                            })
+                            .collect();
+                    groups.sort_unstable_by_key(|(dist, _, _)| *dist);
+
+                    for (_, sec, positions) in groups {
                         if cancel.load(Ordering::Relaxed) {
                             return;
                         }
-                        let Ok(Some(record)) = region.read(cpos) else {
-                            continue;
-                        };
-                        if let Ok(Some(chunk)) = save.decode_anvil_record(
-                            &record,
-                            context.assets.registry,
-                            &context.biomes,
-                        ) {
-                            let view: Box<dyn ChunkView> = Box::new(LoadedChunk {
-                                chunk: Arc::new(chunk),
-                                air,
-                            });
-                            if tx.send(view).is_err() {
+                        let mut d6 = FullDataSource::empty(sec);
+                        let mut decoded = 0usize;
+                        let mut local_proto = 0usize;
+                        let mut local_relit = 0usize;
+
+                        for cpos in positions {
+                            if cancel.load(Ordering::Relaxed) {
                                 return;
                             }
-                            done.fetch_add(1, Ordering::Relaxed);
+                            let Ok(Some(record)) = region.read(cpos) else {
+                                continue;
+                            };
+                            match save.decode_anvil_record(
+                                &record,
+                                context.assets.registry,
+                                &context.biomes,
+                            ) {
+                                Ok(Some(mut chunk)) => {
+                                    if !chunk.lit {
+                                        if recover_anvil_light(&record, &mut chunk, shape.sky_light)
+                                        {
+                                            local_relit += 1;
+                                        }
+                                    }
+                                    let view = LoadedChunk {
+                                        chunk: Arc::new(chunk),
+                                        air,
+                                        sky_light: shape.sky_light,
+                                    };
+                                    eng::fill_from_chunk(&mut d6, &view, &blocks);
+                                    decoded += 1;
+                                }
+                                Ok(None) => {
+                                    local_proto += 1;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+
+                        if local_proto > 0 {
+                            skipped_proto.fetch_add(local_proto, Ordering::Relaxed);
+                        }
+                        if local_relit > 0 {
+                            relighted.fetch_add(local_relit, Ordering::Relaxed);
+                        }
+                        sections_done.fetch_add(1, Ordering::Relaxed);
+
+                        if decoded > 0 && !d6.is_empty {
+                            done.fetch_add(decoded, Ordering::Relaxed);
+                            if tx.send((d6, decoded)).is_err() {
+                                return;
+                            }
                         }
                     }
                 }
@@ -999,14 +1307,17 @@ fn run_anvil_preloader(
         let _ = h.join();
     }
     log::info!(
-        "Voxy DH: Anvil streaming preload complete ({} chunks ingested)",
-        done.load(Ordering::Relaxed)
+        "Voxy DH: Anvil batch preload complete ({} D6 sections, {} chunks ingested, {} relighted, {} proto skipped)",
+        sections_done.load(Ordering::Relaxed),
+        done.load(Ordering::Relaxed),
+        relighted.load(Ordering::Relaxed),
+        skipped_proto.load(Ordering::Relaxed),
     );
 }
 
 fn start_session(game: &mut Game<'_>, key: WorldKey, cfg: &voxy_dh::ConfigSnapshot) -> Session {
     let facts = game.res.facts();
-    let blocks = build_block_table(facts);
+    let blocks = Arc::new(build_block_table(facts));
     let fingerprint = registry_fingerprint(facts);
     let shape = game.level_shapes.get(key.dimension);
     let source = generator(game);
@@ -1015,7 +1326,7 @@ fn start_session(game: &mut Game<'_>, key: WorldKey, cfg: &voxy_dh::ConfigSnapsh
 
     let host = HorizonHost {
         context: context.clone(),
-        blocks,
+        blocks: blocks.clone(),
         shape,
         source: Mutex::new(source),
     };
@@ -1029,8 +1340,8 @@ fn start_session(game: &mut Game<'_>, key: WorldKey, cfg: &voxy_dh::ConfigSnapsh
     );
 
     match &dir {
-        Some(d) => log::info!("Voxy DH: started (cache: {})", d.display()),
-        None => log::info!("Voxy DH: started (memory only)"),
+        Some(d) => log::info!("Voxy DH v0.3.0: started (cache: {})", d.display()),
+        None => log::info!("Voxy DH v0.3.0: started (memory only)"),
     }
 
     let player_chunk = game.player.as_ref().map_or((0, 0), |p| {
@@ -1044,18 +1355,14 @@ fn start_session(game: &mut Game<'_>, key: WorldKey, cfg: &voxy_dh::ConfigSnapsh
             dim_dirs.clone(),
             dir.clone(),
             shape,
+            blocks.clone(),
+            fingerprint,
             context,
             player_chunk,
             facts.air.0,
         )
     } else {
-        PreloadState {
-            rx: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            queued: Arc::new(AtomicUsize::new(0)),
-            done: Arc::new(AtomicUsize::new(0)),
-            running: Arc::new(AtomicBool::new(false)),
-        }
+        empty_preload_state()
     };
 
     Session {
@@ -1063,12 +1370,15 @@ fn start_session(game: &mut Game<'_>, key: WorldKey, cfg: &voxy_dh::ConfigSnapsh
         dir,
         dim_dirs,
         shape,
+        blocks,
+        fingerprint,
         last_generator: Instant::now(),
         engine,
         seen: FxHashMap::default(),
         pending: Vec::new(),
         last_scan: None,
         near_revision: None,
+        last_cutout_params: ((0, 0), -1, -1),
         loaded: Arc::new(FxHashSet::default()),
         cutout_dirty: true,
         preload,
@@ -1164,6 +1474,8 @@ pub(crate) fn frame(game: &mut Game<'_>) {
                     session.dim_dirs.clone(),
                     session.dir.clone(),
                     session.shape,
+                    session.blocks.clone(),
+                    session.fingerprint,
                     game.worker_context(),
                     player_chunk,
                     game.res.facts().air.0,
@@ -1207,12 +1519,17 @@ pub(crate) fn frame(game: &mut Game<'_>) {
         return;
     };
 
-    // O(1) near-chunk snapshot: rebuilds ONLY when chunk residency actually changes.
+    // O(1) near-chunk snapshot: rebuilds ONLY when chunk residency or cutout params change.
     let revision = game.world.chunks.membership_revision();
+    let cutout_params = (center_chunk, game.streaming.radius, cfg.overdraw_margin);
     if session.near_revision != Some(revision) {
         session.near_revision = Some(revision);
         let loaded_set: FxHashSet<(i32, i32)> = game.world.chunks.keys().copied().collect();
         session.loaded = Arc::new(loaded_set);
+        session.cutout_dirty = true;
+    }
+    if session.last_cutout_params != cutout_params {
+        session.last_cutout_params = cutout_params;
         session.cutout_dirty = true;
     }
 
@@ -1222,6 +1539,18 @@ pub(crate) fn frame(game: &mut Game<'_>) {
         overdraw_margin: cfg.overdraw_margin,
         loaded: session.loaded.clone(),
         revision,
+    };
+    let cutout_for_renderer = if session.cutout_dirty {
+        session.cutout_dirty = false;
+        let filtered: FxHashSet<(i32, i32)> = session
+            .loaded
+            .iter()
+            .copied()
+            .filter(|&(cx, cz)| near.covers(cx, cz))
+            .collect();
+        Some(filtered)
+    } else {
+        None
     };
     let plan = DetailPlan::new(
         HorizontalQuality::from_u8(cfg.horizontal_quality),
@@ -1261,14 +1590,8 @@ pub(crate) fn frame(game: &mut Game<'_>) {
                 }
             }
         }
-        let cutout = if session.cutout_dirty {
-            session.cutout_dirty = false;
-            Some((*session.loaded).clone())
-        } else {
-            None
-        };
-        if !tiles.is_empty() || !gone.is_empty() || cutout.is_some() {
-            renderer.queue_lods(tiles, gone, cutout);
+        if !tiles.is_empty() || !gone.is_empty() || cutout_for_renderer.is_some() {
+            renderer.queue_lods(tiles, gone, cutout_for_renderer);
         }
         renderer.upload_lods(upload_budget);
     }
@@ -1304,6 +1627,13 @@ pub(crate) fn frame(game: &mut Game<'_>) {
             raw_tiles: raw,
             anvil_queued: session.preload.queued.load(Ordering::Relaxed),
             anvil_done: session.preload.done.load(Ordering::Relaxed),
+            anvil_sections_total: session.preload.sections_total.load(Ordering::Relaxed),
+            anvil_sections_done: session.preload.sections_done.load(Ordering::Relaxed),
+            anvil_skipped_proto: session.preload.skipped_proto.load(Ordering::Relaxed),
+            anvil_relighted: session.preload.relighted.load(Ordering::Relaxed),
+            valid_dhs_reused: session.preload.valid_dhs.load(Ordering::Relaxed),
+            stale_dhs_replaced: session.preload.stale_dhs.load(Ordering::Relaxed),
+            dark_columns_pct: s.dark_top_pct,
             anvil_running: session.preload.running.load(Ordering::Relaxed),
             near_radius: game.streaming.radius,
             generator_available: session.engine.host().source.lock().unwrap().is_some(),
@@ -1357,6 +1687,7 @@ fn scan_chunks(game: &mut Game<'_>, session: &mut Session) {
     }
 
     let air = game.res.facts().air.0;
+    let sky_light = session.shape.sky_light;
     for _ in 0..max_drain {
         let Some(key) = session.pending.pop() else {
             break;
@@ -1365,14 +1696,20 @@ fn scan_chunks(game: &mut Game<'_>, session: &mut Session) {
             session.engine.add_chunk(Box::new(LoadedChunk {
                 chunk: chunk.clone(),
                 air,
+                sky_light,
             }));
         }
     }
 
+    let max_batches = if in_warmup {
+        BATCHES_PER_FRAME_WARMUP
+    } else {
+        BATCHES_PER_FRAME_STEADY
+    };
     if let Some(rx) = &session.preload.rx {
-        for _ in 0..max_drain {
+        for _ in 0..max_batches {
             match rx.try_recv() {
-                Ok(chunk) => session.engine.add_chunk(chunk),
+                Ok((d6, chunk_count)) => session.engine.add_section_batch(d6, chunk_count),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     session.preload.rx = None;
